@@ -1,0 +1,1247 @@
+# -*- coding: utf-8 -*-
+# vectorize.py — PNG -> 말끔한 SVG (선·면 분리 · 곡선 맞춤 · 도형 인식)   engine v2
+# usage: vectorize.py <src.png> <dst.svg> '<json opts>'   -> prints one JSON line
+# numpy + Pillow 만 쓴다 (scipy·opencv·vtracer 없이 돈다). 원본 PNG는 절대 건드리지 않는다.
+import sys, json, os, math, time
+import numpy as np
+from PIL import Image, ImageFilter, ImageDraw
+
+VERSION = 'vec-2.5'
+
+# ---------------------------------------------------------------- colour
+def rgb2lab(a):
+    a = np.asarray(a, np.float32) / 255.0
+    a = np.where(a > 0.04045, ((a + 0.055) / 1.055) ** 2.4, a / 12.92)
+    M = np.array([[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]], np.float32)
+    xyz = a @ M.T / np.array([0.95047, 1.0, 1.08883], np.float32)
+    f = np.where(xyz > 0.008856, np.cbrt(xyz), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1).astype(np.float32)
+
+def hexof(c):
+    return '#%02X%02X%02X' % tuple(int(max(0, min(255, round(float(v))))) for v in c)
+
+def unhex(h):
+    return [int(h[i:i + 2], 16) for i in (1, 3, 5)]
+
+def nearest(lab, cen, chunk=400000):
+    out = np.empty(len(lab), np.int32)
+    for s in range(0, len(lab), chunk):
+        d = ((lab[s:s + chunk, None, :] - cen[None]) ** 2).sum(-1)
+        out[s:s + chunk] = d.argmin(1)
+    return out
+
+def kmeans(lab, k, rng, iters=14):
+    n = len(lab)
+    cen = [lab[rng.integers(n)]]
+    d = ((lab - cen[0]) ** 2).sum(1)
+    for _ in range(1, k):                      # k-means++
+        ds = float(d.sum())
+        if ds < 1e-3: break                     # 색이 더 없음
+        cen.append(lab[rng.choice(n, p=d.astype(np.float64) / float(d.astype(np.float64).sum()))])
+        d = np.minimum(d, ((lab - cen[-1]) ** 2).sum(1))
+    cen = np.array(cen, np.float32)
+    for _ in range(iters):
+        lb = nearest(lab, cen)
+        for j in range(len(cen)):
+            m = lb == j
+            if m.any(): cen[j] = lab[m].mean(0)
+    lb = nearest(lab, cen)
+    cnt = np.bincount(lb, minlength=len(cen))
+    return cen[cnt > 0], cnt[cnt > 0]
+
+def build_palette(rgb, lab, ok, flat, max_colors, merge_de, rng):
+    """평평한(가장자리 아닌) 픽셀에서만 색을 뽑는다 → 번진 중간색이 팔레트에 안 들어온다"""
+    m = ok & flat
+    if m.sum() < 2000: m = ok
+    idx = np.flatnonzero(m.ravel())
+    if len(idx) > 160000: idx = rng.choice(idx, 160000, replace=False)
+    sl, sr = lab.reshape(-1, 3)[idx], rgb.reshape(-1, 3)[idx].astype(np.float32)
+    cen, cnt = kmeans(sl, min(max(max_colors * 2, 12), 44), rng)
+    cen, cnt = list(cen), list(cnt.astype(np.float64)); N = float(sum(cnt))
+    def closest(costfn):
+        best = None
+        for i in range(len(cen)):
+            for j in range(i + 1, len(cen)):
+                c = costfn(i, j)
+                if best is None or c < best[0]: best = (c, i, j)
+        return best
+    def merge(i, j):
+        w = cnt[i] + cnt[j]; cen[i] = (cen[i] * cnt[i] + cen[j] * cnt[j]) / w; cnt[i] = w; del cen[j]; del cnt[j]
+    def dist(i, j):                                # 아주 어두운 색끼리는 눈에 거의 같아 보이므로 더 쉽게 합친다
+        d = float(np.sqrt(((cen[i] - cen[j]) ** 2).sum()))
+        return d / 1.7 if max(cen[i][0], cen[j][0]) < 30 else d
+    while len(cen) > 1:
+        c, i, j = closest(dist)
+        if c >= merge_de: break
+        merge(i, j)
+    while len(cen) > max_colors:
+        c, i, j = closest(lambda i, j: dist(i, j) * (min(cnt[i], cnt[j]) / N) ** 0.3)
+        merge(i, j)
+    cen = np.array(cen, np.float32)
+    for _ in range(3):
+        lb = nearest(sl, cen)
+        for j in range(len(cen)):
+            mm = lb == j
+            if mm.any(): cen[j] = sl[mm].mean(0)
+    for _ in range(6):                             # 다듬은 뒤 다시 가까워진 색은 한 번 더 합친다
+        lb = nearest(sl, cen)
+        keep = [j for j in range(len(cen)) if (lb == j).any()]
+        cen = cen[keep]; lb = nearest(sl, cen)
+        cen = list(cen); cnt = [float((lb == j).sum()) for j in range(len(cen))]
+        if len(cen) < 2: cen = np.array(cen, np.float32); break
+        c, i, j = closest(dist)
+        if c >= merge_de: cen = np.array(cen, np.float32); break
+        merge(i, j); cen = np.array(cen, np.float32)
+    lb = nearest(sl, cen)
+    keep = [j for j in range(len(cen)) if (lb == j).any()]
+    cols = np.array([np.median(sr[lb == j], 0) for j in keep], np.float32)   # 대표색은 가운데값(섞인 색 방지)
+    return cen[keep], cols
+
+# ---------------------------------------------------------------- raster helpers (PIL = C 속도)
+def pil(m): return Image.fromarray((m.astype(np.uint8)) * 255, 'L')
+def _or(m, r, ax):
+    out = m.copy()
+    for s in range(1, r + 1):
+        if ax: out[:, s:] |= m[:, :-s]; out[:, :-s] |= m[:, s:]
+        else: out[s:] |= m[:-s]; out[:-s] |= m[s:]
+    return out
+def dil(m, r): return _or(_or(m, r, 1), r, 0)
+def ero(m, r): return ~dil(~m, r)
+def dil_round(m, r):
+    """원에 가까운(팔각) 팽창: 네모 팽창과 십자 팽창을 번갈아"""
+    out = m
+    for t in range(r):
+        if t % 2 == 0: out = dil(out, 1)
+        else:
+            o = out.copy(); o[1:] |= out[:-1]; o[:-1] |= out[1:]; o[:, 1:] |= out[:, :-1]; o[:, :-1] |= out[:, 1:]; out = o
+    return out
+
+# ---------------------------------------------------------------- marching squares (부분 픽셀 윤곽)
+def trace(F, thr=127.5):
+    """F: 2D uint8 field (테두리는 0이어야 함) -> [(n,2) float32 x,y] 닫힌 고리들. 안쪽이 항상 같은 쪽."""
+    H, W = F.shape
+    B = F > thr
+    case = (B[:-1, :-1] * 8 + B[:-1, 1:] * 4 + B[1:, 1:] * 2 + B[1:, :-1]).astype(np.uint8)
+    ys, xs = np.nonzero((case != 0) & (case != 15))
+    if len(ys) == 0: return []
+    cs = case[ys, xs]
+    ys = ys.astype(np.int64); xs = xs.astype(np.int64)
+    T = ys * W + xs; Bt = (ys + 1) * W + xs; L = H * W + ys * W + xs; R = L + 1
+    frm, to = [], []
+    def add(m, f, t):
+        if m.any(): frm.append(f[m]); to.append(t[m])
+    add(cs == 1, L, Bt); add(cs == 2, Bt, R); add(cs == 4, R, T); add(cs == 8, T, L)
+    add(cs == 3, L, R); add(cs == 12, R, L); add(cs == 6, Bt, T); add(cs == 9, T, Bt)
+    add(cs == 7, L, T); add(cs == 11, T, R); add(cs == 13, R, Bt); add(cs == 14, Bt, L)
+    m5, m10 = cs == 5, cs == 10
+    if m5.any() or m10.any():
+        Fi = F.astype(np.int32)
+        ctr = (Fi[ys, xs] + Fi[ys, xs + 1] + Fi[ys + 1, xs + 1] + Fi[ys + 1, xs]) > 4 * thr
+        s = m5 & ~ctr; add(s, R, T); add(s, L, Bt)
+        s = m5 & ctr; add(s, L, T); add(s, R, Bt)
+        s = m10 & ~ctr; add(s, T, L); add(s, Bt, R)
+        s = m10 & ctr; add(s, T, R); add(s, Bt, L)
+    frm = np.concatenate(frm); to = np.concatenate(to)
+    o = np.argsort(frm); frm = frm[o]; to = to[o]
+    nxt = np.searchsorted(frm, to)
+    Ff = F.astype(np.float32).ravel()
+    ish = frm < H * W
+    e = np.where(ish, frm, frm - H * W)
+    v0 = Ff[e]; v1 = Ff[np.where(ish, e + 1, e + W)]
+    t = (thr - v0) / np.where(v1 == v0, 1, v1 - v0)
+    px = (e % W).astype(np.float32) + np.where(ish, t, 0)
+    py = (e // W).astype(np.float32) + np.where(ish, 0, t)
+    nl = nxt.tolist(); n = len(nl); seen = bytearray(n); loops = []
+    for s in range(n):
+        if seen[s]: continue
+        idx = []; k = s
+        while not seen[k]:
+            seen[k] = 1; idx.append(k); k = nl[k]
+        if len(idx) >= 4:
+            ii = np.array(idx)
+            loops.append(np.stack([px[ii], py[ii]], 1))
+    return loops
+
+def area(P):
+    x, y = P[:, 0], P[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+def soft_field(mask, own, low, V4, lbl, pal4, kown, R=2, min_contrast=52.0):
+    """층 마스크의 부분 픽셀 덮임값(0..255). 보이는 또렷한 경계(자기 색 ↔ 아래층·투명)에서는 원본의 안티에일리어싱을 읽어
+    '이 픽셀이 안쪽 색 몇 %인지'를 되살린다 → 완만한 사선·큰 곡선에서 픽셀 계단이 생기지 않는다.
+    바깥 색은 그 픽셀에 가장 가까운 아래층 색 하나만 쓴다(세 색이 만나는 곳에서 섞이지 않게).
+    색 차이가 작은 경계(명암 띠)는 진짜 경계가 아니므로 읽지 않고, 넉넉히 둥글린다(band에서 뺌)."""
+    F = mask.astype(np.float32) * 255.0
+    dl, do = dil(low, R), dil(own, R)
+    band = (own & dl) | (low & do)
+    if not band.any(): return F.astype(np.uint8), band, band
+    deepA = own & ~dl; deepB = low & ~do
+    H, W = mask.shape
+    ll = np.where(low, lbl, 255).astype(np.uint8)              # 가장 가까운 아래층 라벨을 안쪽으로 R칸 퍼뜨림
+    for _ in range(R):
+        m = ll.copy()
+        m[1:] = np.minimum(m[1:], ll[:-1]); m[:-1] = np.minimum(m[:-1], ll[1:])
+        m[:, 1:] = np.minimum(m[:, 1:], ll[:, :-1]); m[:, :-1] = np.minimum(m[:, :-1], ll[:, 1:])
+        ll = np.where(low, ll, m)
+    ys, xs = np.nonzero(band)
+    lb = ll[ys, xs]
+    sA = np.zeros((len(ys), 4), np.float32); sB = np.zeros((len(ys), 4), np.float32)
+    nA = np.zeros(len(ys), np.float32); nB = np.zeros(len(ys), np.float32)
+    r = R + 2
+    for dy in range(-r, r + 1):
+        yy = np.clip(ys + dy, 0, H - 1)
+        for dx in range(-r, r + 1):
+            xx = np.clip(xs + dx, 0, W - 1)
+            a = deepA[yy, xx]; b = deepB[yy, xx] & (lbl[yy, xx] == lb)
+            if a.any() or b.any():
+                v = V4[yy, xx]
+                sA += v * a[:, None]; nA += a; sB += v * b[:, None]; nB += b
+    okk = (nA > 0) & (nB > 0)
+    A = sA / np.maximum(nA, 1)[:, None]; B = sB / np.maximum(nB, 1)[:, None]
+    d = A - B; dd = (d * d).sum(1)
+    okk &= dd > min_contrast * min_contrast
+    al = ((V4[ys, xs] - B) * d).sum(1) / np.maximum(dd, 1e-6)
+    al = np.clip(al, 0.0, 1.0)
+    F[ys[okk], xs[okk]] = al[okk] * 255.0
+    # 또렷한 경계인지는 팔레트 색 차이로 판단한다(뾰족한 끝·가는 선처럼 주변 평균을 못 구하는 곳에서도 모서리를 지키려고)
+    dp = pal4[kown][None, :] - pal4[np.minimum(lb, len(pal4) - 1)]
+    sharp = np.zeros_like(band); sharp[ys, xs] = (dp * dp).sum(1) > min_contrast * min_contrast
+    return np.clip(F + 0.5, 0, 255).astype(np.uint8), band, sharp   # band = 보이는 경계 전부, sharp = 그중 또렷한 경계
+
+def trace_field(F, blur=0.0, pad=3, band=None, hidden_blur=0.0):
+    """uint8 덮임값 -> 고리들"""
+    m = F > 0
+    ys = np.flatnonzero(m.any(1)); xs = np.flatnonzero(m.any(0))
+    if len(ys) == 0: return []
+    y0, y1, x0, x1 = ys[0], ys[-1] + 1, xs[0], xs[-1] + 1
+    sub = np.zeros((y1 - y0 + 2 * pad, x1 - x0 + 2 * pad), np.uint8)
+    sub[pad:-pad, pad:-pad] = F[y0:y1, x0:x1]
+    im = Image.fromarray(sub, 'L')
+    fine = np.asarray(im.filter(ImageFilter.GaussianBlur(blur))) if blur > 0 else sub
+    if hidden_blur > blur and band is not None:        # 보이는 경계는 또렷하게, 위층 밑에 숨는 경계는 넉넉히 둥글려 단순하게
+        w = np.zeros(sub.shape, np.uint8); w[pad:-pad, pad:-pad] = dil(band[y0:y1, x0:x1], 3) * 255
+        w = np.asarray(Image.fromarray(w, 'L').filter(ImageFilter.GaussianBlur(2.0))).astype(np.float32) / 255.0
+        coarse = np.asarray(im.filter(ImageFilter.GaussianBlur(hidden_blur))).astype(np.float32)
+        sub = np.clip(fine * w + coarse * (1 - w) + 0.5, 0, 255).astype(np.uint8)
+    else: sub = fine
+    off = np.array([x0 - pad + 0.5, y0 - pad + 0.5], np.float32)
+    return [L + off for L in trace(sub)]
+
+def trace_mask(m, blur=0.0, pad=3):
+    """bool mask -> loops (원본 좌표). bbox로 잘라서 빠르게."""
+    ys = np.flatnonzero(m.any(1)); xs = np.flatnonzero(m.any(0))
+    if len(ys) == 0: return []
+    y0, y1, x0, x1 = ys[0], ys[-1] + 1, xs[0], xs[-1] + 1
+    sub = np.zeros((y1 - y0 + 2 * pad, x1 - x0 + 2 * pad), np.uint8)
+    sub[pad:-pad, pad:-pad] = m[y0:y1, x0:x1] * 255
+    if blur > 0: sub = np.asarray(Image.fromarray(sub, 'L').filter(ImageFilter.GaussianBlur(blur)))
+    off = np.array([x0 - pad + 0.5, y0 - pad + 0.5], np.float32)   # 픽셀 중심 = +0.5
+    return [L + off for L in trace(sub)]
+
+def fill_loops(shape, loops, holes=False):
+    """고리들을 래스터로 칠한다 (holes=False면 바깥 고리만 = 구멍 메움)"""
+    im = Image.new('L', (shape[1], shape[0]), 0); d = ImageDraw.Draw(im)
+    for P in loops:
+        if area(P) > 0: d.polygon([(float(x) - 0.5, float(y) - 0.5) for x, y in P], fill=255)
+    if holes:
+        for P in loops:
+            if area(P) < 0: d.polygon([(float(x) - 0.5, float(y) - 0.5) for x, y in P], fill=0)
+    return np.asarray(im) > 127
+
+# ---------------------------------------------------------------- curve fitting
+def resample(P, step=1.0):
+    Q = np.vstack([P, P[:1]])
+    seg = np.sqrt(((Q[1:] - Q[:-1]) ** 2).sum(1)); s = np.concatenate([[0], np.cumsum(seg)])
+    n = max(8, int(round(s[-1] / step)))
+    t = np.linspace(0, s[-1], n, endpoint=False)
+    return np.stack([np.interp(t, s, Q[:, 0]), np.interp(t, s, Q[:, 1])], 1), s[-1] / n
+
+def unit(v):
+    n = math.hypot(v[0], v[1])
+    return v / n if n > 1e-9 else np.array([1.0, 0.0])
+
+def find_corners(P, step, ang=0.56, ratio=0.6):
+    """모서리 = 짧은 거리에서도 꺾임이 크고(각), 넓게 봐도 꺾임이 더 안 커지는 곳(원호가 아님)"""
+    n = len(P)
+    ks = max(2, int(round(3 / step))); kl = max(ks + 2, int(round(8 / step)))
+    if n < 4 * kl: kl = max(ks + 1, n // 5)
+    if n < 4 * ks: return []
+    def turn(k):
+        a = P - np.roll(P, k, 0); b = np.roll(P, -k, 0) - P
+        return np.abs(np.arctan2(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0], (a * b).sum(1)))
+    ts, tl = turn(ks), turn(kl)
+    cand = (ts > ang) & (ts >= ratio * tl)
+    w = max(2, int(round(4 / step))); out = []
+    idx = np.flatnonzero(cand)
+    if len(idx) == 0: return []
+    pad = np.concatenate([ts[-w:], ts, ts[:w]])
+    for i in idx:
+        if ts[i] >= pad[i:i + 2 * w + 1].max() - 1e-9:
+            if out and (i - out[-1]) < w: continue
+            out.append(int(i))
+    if len(out) > 1 and (out[0] + n - out[-1]) < w: out.pop()
+    return out
+
+def line_isect(p1, d1, p2, d2):
+    den = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(den) < 1e-6: return None
+    t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / den
+    return p1 + d1 * t
+
+def bez_eval(b, u):
+    u = u[:, None]; v = 1 - u
+    return v ** 3 * b[0] + 3 * v * v * u * b[1] + 3 * v * u * u * b[2] + u ** 3 * b[3]
+
+def bez_gen(pts, u, t1, t2):
+    p0, p3 = pts[0], pts[-1]; v = 1 - u
+    b1 = 3 * v * v * u; b2 = 3 * v * u * u
+    A1 = b1[:, None] * t1; A2 = b2[:, None] * t2
+    c00 = (A1 * A1).sum(); c01 = (A1 * A2).sum(); c11 = (A2 * A2).sum()
+    tmp = pts - ((v ** 3 + b1)[:, None] * p0 + (b2 + u ** 3)[:, None] * p3)
+    x0 = (A1 * tmp).sum(); x1 = (A2 * tmp).sum()
+    det = c00 * c11 - c01 * c01
+    seg = math.hypot(*(p3 - p0))
+    if abs(det) > 1e-9:
+        a1 = (x0 * c11 - x1 * c01) / det; a2 = (c00 * x1 - c01 * x0) / det
+    else: a1 = a2 = 0
+    eps = 1e-6 * seg
+    if a1 < eps or a2 < eps or a1 > 1.3 * seg + 0.5 or a2 > 1.3 * seg + 0.5: a1 = a2 = seg / 3.0
+    return np.array([p0, p0 + t1 * a1, p3 + t2 * a2, p3])
+
+def bez_reparam(b, pts, u):
+    d1 = 3 * (b[1:] - b[:-1]); d2 = 2 * (d1[1:] - d1[:-1])
+    uu = u[:, None]; v = 1 - uu
+    q = bez_eval(b, u) - pts
+    q1 = v * v * d1[0] + 2 * v * uu * d1[1] + uu * uu * d1[2]
+    q2 = v * d2[0] + uu * d2[1]
+    num = (q * q1).sum(1); den = (q1 * q1).sum(1) + (q * q2).sum(1)
+    nu = u - np.where(np.abs(den) > 1e-9, num / np.where(den == 0, 1, den), 0)
+    nu = np.clip(nu, 0, 1); nu[0] = 0; nu[-1] = 1
+    return np.maximum.accumulate(nu)
+
+def fit_cubic(pts, t1, t2, tol, out, depth=0):
+    n = len(pts)
+    if n <= 2 or math.hypot(*(pts[-1] - pts[0])) < 1e-6 and n < 4:
+        out.append(('L', pts[-1])); return
+    ch = pts[-1] - pts[0]; cl = math.hypot(*ch)
+    if cl > 1e-6:                                   # 직선이면 직선으로
+        dv = np.abs((pts[:, 0] - pts[0, 0]) * ch[1] - (pts[:, 1] - pts[0, 1]) * ch[0]) / cl
+        if depth == 0 and n > 20: dv = dv[6:-6]
+        elif depth == 0 and n > 12: dv = dv[3:-3]                    # 모서리 옆 몇 픽셀은 흐림으로 둥글다
+        if depth == 0 and dv.max() < min(tol * 0.6, 0.5, 0.1 + 0.02 * cl):
+            pr = ((pts - pts[0]) @ ch) / cl
+            if pr.min() > -0.5 and pr.max() < cl + 0.5:
+                out.append(('L', pts[-1])); return
+    seg = np.sqrt(((pts[1:] - pts[:-1]) ** 2).sum(1)); u = np.concatenate([[0], np.cumsum(seg)]); u = u / u[-1]
+    tol2 = tol * tol; split = n // 2; b = None
+    for it in range(5):
+        b = bez_gen(pts, u, t1, t2)
+        e = ((bez_eval(b, u) - pts) ** 2).sum(1); split = int(e.argmax()); err = float(e[split])
+        if err < tol2:
+            out.append(('C', b[1], b[2], b[3])); return
+        if err > tol2 * 36 or n < 6: break
+        u = bez_reparam(b, pts, u)
+    if n < 5 or depth > 40:
+        out.append(('C', b[1], b[2], b[3])); return
+    split = min(max(split, 2), n - 3)
+    w = min(3, split, n - 1 - split)
+    tc = unit(pts[split - w] - pts[split + w])
+    fit_cubic(pts[:split + 1], t1, tc, tol, out, depth + 1)
+    fit_cubic(pts[split:], -tc, t2, tol, out, depth + 1)
+
+def end_tan(pts, fwd=True, reach=5):
+    n = len(pts); k = min(reach, n - 1)
+    return unit(pts[k] - pts[0]) if fwd else unit(pts[n - 1 - k] - pts[n - 1])
+
+def arc_cubics(cx, cy, ra, rb, rot, t0, dt):
+    """타원 호 -> 90도 이하 조각의 3차 베지어 (오차 0.03% 이하). 어느 편집 툴에서도 안전하게 열림."""
+    n = max(1, int(math.ceil(abs(dt) / (math.pi / 2) - 0.07))); h = dt / n
+    k = 4.0 / 3.0 * math.tan(h / 4.0); co, si = math.cos(rot), math.sin(rot); out = []
+    def pt(t): x, y = ra * math.cos(t), rb * math.sin(t); return np.array([cx + x * co - y * si, cy + x * si + y * co])
+    def dv(t): x, y = -ra * math.sin(t), rb * math.cos(t); return np.array([x * co - y * si, x * si + y * co])
+    for i in range(n):
+        a, b = t0 + i * h, t0 + (i + 1) * h
+        out.append(('C', pt(a) + k * dv(a), pt(b) - k * dv(b), pt(b)))
+    return out
+
+def fit_arc(pts, tol):
+    """구간이 원호면 (cx, cy, r, t0, dt)"""
+    n = len(pts)
+    if n < 8: return None
+    x, y = pts[:, 0].astype(np.float64), pts[:, 1].astype(np.float64); mx, my = x.mean(), y.mean(); X, Y = x - mx, y - my
+    try: sol = np.linalg.lstsq(np.stack([2 * X, 2 * Y, np.ones_like(X)], 1), X * X + Y * Y, rcond=None)[0]
+    except Exception: return None
+    r2 = sol[2] + sol[0] ** 2 + sol[1] ** 2
+    if r2 <= 1: return None
+    r = math.sqrt(r2)
+    if r > 4000: return None
+    if np.abs(np.hypot(X - sol[0], Y - sol[1]) - r).max() > min(0.42, tol * 0.5): return None
+    ang = np.unwrap(np.arctan2(Y - sol[1], X - sol[0])); dt = float(ang[-1] - ang[0])
+    if abs(dt) < 0.45 or abs(dt) > 2 * math.pi - 0.2: return None
+    if (np.diff(ang) * np.sign(dt) < -0.05).any(): return None
+    return (mx + sol[0], my + sol[1], r, float(ang[0]), dt)
+
+def _wraps(u, v):
+    """고리가 맞춘 중심을 실제로 한 바퀴 도는지. 가늘고 휜 조각(초승달·띠)은 아주 큰 원의 한쪽 호에 양쪽 변이 다 붙어서
+    오차만 보면 원으로 통과한다(vec-2.1: 반지름 861px짜리 원이 그림을 덮음). 각도가 한 바퀴를 고르게 덮고 감긴 수가 1일 때만 원·타원으로 본다."""
+    a = np.arctan2(v, u); d = np.diff(np.concatenate([a, a[:1]]))
+    d = (d + np.pi) % (2 * np.pi) - np.pi
+    if abs(abs(d.sum()) - 2 * np.pi) > 0.5: return False                 # 중심을 한 번 감아야 한다
+    g = np.sort(a); gap = np.diff(np.concatenate([g, g[:1] + 2 * np.pi])).max()
+    return gap < 0.9                                                      # 빈 각도 구간이 52도보다 크면 호일 뿐이다
+
+def fit_ellipse(P, tol):
+    """모서리 없는 닫힌 고리가 원·타원이면 정확한 원호로 (형태 보존)"""
+    x, y = P[:, 0].astype(np.float64), P[:, 1].astype(np.float64)
+    mx, my = x.mean(), y.mean(); X, Y = x - mx, y - my
+    A = np.stack([2 * X, 2 * Y, np.ones_like(X)], 1)
+    try: sol = np.linalg.lstsq(A, X * X + Y * Y, rcond=None)[0]
+    except Exception: return None
+    cx, cy = sol[0], sol[1]; r2 = sol[2] + cx * cx + cy * cy
+    if r2 > 0:
+        r = math.sqrt(r2); dev = np.abs(np.hypot(X - cx, Y - cy) - r).max()
+        if dev < max(tol * 0.75, 0.006 * r) and r > 1.5 and _wraps(X - cx, Y - cy):
+            return (mx + cx, my + cy, r, r, 0.0)
+    D = np.stack([X * X, X * Y, Y * Y, X, Y, np.ones_like(X)], 1)
+    try:
+        _, _, vt = np.linalg.svd(D, full_matrices=False)
+    except Exception: return None
+    a, b, c, d, e, f = vt[-1]
+    if b * b - 4 * a * c >= -1e-12: return None
+    den = b * b - 4 * a * c
+    x0 = (2 * c * d - b * e) / den; y0 = (2 * a * e - b * d) / den
+    th = 0.5 * math.atan2(b, a - c)
+    co, si = math.cos(th), math.sin(th)
+    ap = a * co * co + b * co * si + c * si * si; cp = a * si * si - b * co * si + c * co * co
+    f0 = a * x0 * x0 + b * x0 * y0 + c * y0 * y0 + d * x0 + e * y0 + f
+    if ap == 0 or cp == 0 or -f0 / ap <= 0 or -f0 / cp <= 0: return None
+    ra, rb = math.sqrt(-f0 / ap), math.sqrt(-f0 / cp)
+    if min(ra, rb) < 1.5 or max(ra, rb) / min(ra, rb) > 12: return None
+    xr = (X - x0) * co + (Y - y0) * si; yr = -(X - x0) * si + (Y - y0) * co
+    rho = np.hypot(xr / ra, yr / rb)
+    dev = (np.abs(rho - 1) * np.minimum(ra, rb)).max()          # 근사 거리(보수적이진 않아 tol을 낮춰 씀)
+    if dev < max(tol * 0.6, 0.005 * min(ra, rb)) and _wraps(xr / ra, yr / rb):
+        return (mx + x0, my + y0, ra, rb, math.degrees(th))
+    return None
+
+def _gk(sig):
+    r = max(1, int(3 * sig + 0.5)); k = np.exp(-0.5 * (np.arange(-r, r + 1) / sig) ** 2); return k / k.sum(), r
+
+def smooth_closed(Q, sig):
+    n = len(Q); sig = min(sig, n / 14.0)
+    if sig < 0.4: return Q
+    k, r = _gk(sig); E = np.vstack([Q[-r:], Q, Q[:r]])
+    return np.stack([np.convolve(E[:, 0], k, 'valid'), np.convolve(E[:, 1], k, 'valid')], 1)
+
+def smooth_open(Q, sig):
+    """양 끝(모서리)은 그대로 두고 사이만 고르게 — 픽셀 계단·잔떨림을 없애되 형태는 유지"""
+    n = len(Q); sig = min(sig, (n - 1) / 7.0)
+    if sig < 0.4 or n < 5: return Q
+    k, r = _gk(sig); r = min(r, n - 1); k = k[len(k) // 2 - r: len(k) // 2 + r + 1]; k = k / k.sum()
+    head = 2 * Q[0] - Q[1:r + 1][::-1]; tail = 2 * Q[-1] - Q[-r - 1:-1][::-1]
+    E = np.vstack([head, Q, tail])
+    out = np.stack([np.convolve(E[:, 0], k, 'valid'), np.convolve(E[:, 1], k, 'valid')], 1)
+    out[0] = Q[0]; out[-1] = Q[-1]
+    return out
+
+def straight_runs(P, step, cors=(), minlen=40.0, dev=0.24, shortlen=11.0):
+    """부드럽게 이어진 곡선 속의 곧은 구간 -> [(i0, i1)].
+    긴 구간(40px~)은 그대로, 짧은 구간(11px~)은 양 끝이 모서리거나 바로 옆이 확 휘는 곳(둥근 모서리)일 때만 직선으로 본다
+    → 큰 곡선의 일부를 직선으로 깎아 버리는 일이 없다."""
+    n = len(P); k = max(3, int(round(12 / step))); k3 = max(2, int(round(3 / step)))
+    if n < 3 * k: k = max(k3 + 1, n // 6)
+    if n < 6 * k3: return []
+    def kap_(kk):
+        a = P - np.roll(P, kk, 0); b = np.roll(P, -kk, 0) - P
+        return np.abs(np.arctan2(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0], (a * b).sum(1))) / (kk * step)
+    kap, kap3 = kap_(k), kap_(k3)
+    flat = (kap < 0.0045) | (kap3 < 0.012)
+    if flat.all() or not flat.any(): return []
+    s0 = int(np.flatnonzero(~flat)[0]); f = np.roll(flat, -s0)
+    d = np.diff(np.concatenate([[0], f.astype(np.int8), [0]]))
+    cset = np.array(sorted(cors), np.int64) if len(cors) else None
+    def near_corner(q): return cset is not None and int(np.minimum((cset - q) % n, (q - cset) % n).min()) <= 16
+    runs = []
+    for st, en in zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)):
+        i, j = int(st), int(en) - 1                 # 포함 구간 (말린 인덱스)
+        while j - i >= shortlen / step:             # 양 끝을 줄여 가며 진짜 직선만 남김
+            def dmax(i_, j_):
+                idx = (np.arange(i_, j_ + 1) + s0) % n; Q = P[idx]; ch = Q[-1] - Q[0]; cl = math.hypot(*ch)
+                return np.abs((Q[:, 0] - Q[0, 0]) * ch[1] - (Q[:, 1] - Q[0, 1]) * ch[0]) / max(cl, 1e-9)
+            dv = dmax(i, j)
+            if dv.max() < (dev if (j - i) * step >= minlen else 0.16):
+                core = P[(np.arange(i, j + 1) + s0) % n]; cc = core.mean(0); nv = np.linalg.svd(core - cc, full_matrices=False)[2][1]
+                off = lambda q: abs(float(((P[(q + s0) % n] - cc) * nv).sum()))
+                for _ in range(int(20 / step)):             # 곡률 창 때문에 짧게 잡힌 양 끝을 직선인 데까지만 늘림
+                    if j - i + 2 < n and off(j + 1) < 0.13: j += 1
+                    else: break
+                for _ in range(int(20 / step)):
+                    if j - i + 2 < n and off(i - 1) < 0.13: i -= 1
+                    else: break
+                a_, b_ = (i + s0) % n, (j + s0) % n; Ln = (j - i) * step
+                if Ln < minlen:                             # 짧은 직선: 양 끝 바깥이 확 휘거나 모서리여야 함
+                    need = 1.3 / max(Ln, 1.0); w5 = max(3, int(5 / step))
+                    ka = float(kap3[(a_ - 2 - np.arange(w5)) % n].mean()); kb = float(kap3[(b_ + 2 + np.arange(w5)) % n].mean())
+                    if not ((ka > need or near_corner(a_)) and (kb > need or near_corner(b_))): break
+                runs.append((a_, b_)); break
+            m = int(dv.argmax())
+            if m - 0 < (j - i) - m: i += max(1, m // 2 + 1)
+            else: j -= max(1, ((j - i) - m) // 2 + 1)
+    return runs
+
+def side_line(Q, cut):
+    """모서리에서 바깥으로 나가는 점들 Q(0 = 모서리)에서 변의 직선을 구한다: 길게 곧으면 길게, 아니면 짧게"""
+    for Lw in (40, 24, 12, 6):
+        seg = Q[cut:cut + Lw]
+        if len(seg) < min(Lw, 5): continue
+        c = seg.mean(0); u, sv, vt = np.linalg.svd(seg - c, full_matrices=False); d = vt[0]
+        if Lw > 6 and np.abs((seg - c) @ vt[1]).max() > 0.3: continue
+        if ((seg[-1] - seg[0]) * d).sum() < 0: d = -d
+        return c, d                                   # d: 모서리에서 멀어지는 방향
+    return Q[cut], unit(Q[min(cut + 5, len(Q) - 1)] - Q[cut])
+
+def fit_loop(P0, tol, **kw):
+    """안전망: 맞춘 결과(조절점 포함)가 원래 고리의 범위를 벗어나면 도형 맞춤을 끄고 다시, 그래도 벗어나면 점을 그대로 잇는다.
+    어떤 맞춤이 잘못돼도 그림 위로 큰 덩어리가 덮이는 일은 없게 한다."""
+    lo, hi = P0.min(0), P0.max(0)                        # 모서리 살리기·다듬기로 몇 px 나가는 것은 정상. 크게 벗어난 것만 잡는다
+    m = max(8.0, 3.0 * tol, min(0.25 * float((hi - lo).max()), 0.03 * float(np.hypot(*(hi - lo))) + 8.0))
+    T = np.linspace(0.125, 1.0, 8)[:, None]
+    def inside(cmds):                                   # 조절점이 아니라 실제 곡선이 지나는 자리로 본다(조절점은 원래 멀리 나갈 수 있다)
+        cur = None
+        for c in cmds:
+            if c[0] == 'C':
+                q = ((1 - T) ** 3) * cur + 3 * ((1 - T) ** 2) * T * c[1] + 3 * (1 - T) * (T ** 2) * c[2] + (T ** 3) * c[3]
+            else: q = np.asarray(c[-1], np.float64)[None, :]
+            if not np.isfinite(q).all() or (q < lo - m).any() or (q > hi + m).any(): return False
+            cur = np.asarray(c[-1], np.float64)
+        return True
+    # 작은 무늬(입·눈썹·작은 꽃잎)는 더 촘촘히 맞춘다: 0.85px 오차는 큰 면에서는 안 보이지만 굵기 12px짜리 획에서는 둥근 끝이 뾰족해 보인다.
+    # 굵기(넓이×2÷둘레)가 40px보다 가늘고 둘레가 600px보다 짧을수록 곡선 오차와 다듬기를 줄인다(최대 0.45배). 긴 외곽선·큰 면은 그대로.
+    Q0 = np.vstack([P0, P0[:1]]); per = float(np.sqrt(((Q0[1:] - Q0[:-1]) ** 2).sum(1)).sum()); wid = 2.0 * abs(area(P0)) / max(per, 1e-6)
+    f = min(1.0, max(0.45, wid / 40.0, per / 600.0))
+    if f < 1.0:
+        kw = dict(kw); kw['ctol'] = tol * f
+        g = max(f, 0.62); kw['polish'] = kw.get('polish', 1.6) * g; kw['soft_polish'] = kw.get('soft_polish', 4.5) * g
+    cmds, ns = _fit_loop(P0, tol, **kw)
+    if inside(cmds): return cmds, ns
+    if kw.get('shapes', True):
+        k2 = dict(kw); k2['shapes'] = False
+        cmds, ns = _fit_loop(P0, tol, **k2)
+        if inside(cmds): return cmds, ns
+    P, _ = resample(P0, max(1.0, tol))
+    return [('M', P[0])] + [('L', q) for q in P[1:]], len(P) - 1
+
+def _fit_loop(P0, tol, shapes=True, sharpen=True, polish=1.6, sharp=None, soft_polish=4.5, ctol=None):
+    """닫힌 고리 -> 명령 목록 [('M',p), ('L',p), ('C',c1,c2,p), ('A',rx,ry,rot,sweep,p) ...]"""
+    P, step = resample(P0, 1.0)
+    n = len(P)
+    cors = find_corners(P, step)
+    wsh = None
+    if sharp is not None:                              # 점마다 '또렷한 경계인가'(0..1). 명암 띠·숨는 경계는 0 → 모서리·직선을 찾지 않고 넉넉히 다듬는다
+        yy = np.clip(np.floor(P[:, 1]).astype(int), 0, sharp.shape[0] - 1); xx = np.clip(np.floor(P[:, 0]).astype(int), 0, sharp.shape[1] - 1)
+        wv = sharp[yy, xx].astype(np.float32); kk = max(2, int(5 / step))
+        if n > 2 * kk + 1:
+            E = np.concatenate([wv[-kk:], wv, wv[:kk]]); wv = np.convolve(E, np.ones(2 * kk + 1, np.float32) / (2 * kk + 1), 'valid')
+        if wv.min() < 0.95:
+            wsh = wv; cors = [c for c in cors if wsh[c] > 0.5]
+    if shapes and cors and 14 <= n <= 420:                       # 작은 고리는 모서리 판정이 불안하니 원·타원부터 맞춰 본다
+        el = fit_ellipse(smooth_closed(P, polish / step) if polish > 0 else P, tol * 0.8)
+        if el: cors = []
+    Praw = P
+    if polish > 0:
+        if not cors:
+            P = smooth_closed(Praw, polish / step)
+            if wsh is not None: P = P * wsh[:, None] + smooth_closed(Praw, soft_polish / step) * (1 - wsh[:, None])
+        else:
+            Q = P.copy()
+            for a_i, c in enumerate(cors):
+                e = cors[(a_i + 1) % len(cors)]
+                idx = np.arange(c, e + 1) if e > c else np.concatenate([np.arange(c, n), np.arange(0, e + 1)])
+                if len(idx) >= 5: Q[idx] = smooth_open(P[idx], polish / step)
+            P = Q
+    if shapes and not cors and n >= 14:
+        el = fit_ellipse(P, tol)
+        if el:
+            cx, cy, ra, rb, rot = el; co, si = math.cos(math.radians(rot)), math.sin(math.radians(rot))
+            p1 = np.array([cx + ra * co, cy + ra * si])
+            sg = 1.0 if area(P) > 0 else -1.0
+            return [('M', p1)] + arc_cubics(cx, cy, ra, rb, math.radians(rot), 0.0, sg * 2 * math.pi), 4
+    runs = straight_runs(P, step, cors) if shapes else []
+    if wsh is not None and runs:
+        runs = [(i, j) for (i, j) in runs if float(wsh[(np.arange(i, i + ((j - i) % n) + 1)) % n].mean()) > 0.85]
+    # 끊는 점: 모서리(c) + 곧은 구간의 양 끝(s). 모서리 근처의 구간 끝은 모서리에 붙인다.
+    brk = {c: 'c' for c in cors}
+    cyc = lambda a, b: min((a - b) % n, (b - a) % n)
+    lines = set()
+    for (i, j) in runs:
+        for c in cors:
+            if cyc(i, c) <= 16: i = c
+            if cyc(j, c) <= 16: j = c
+        if i == j or ((j - i) % n) * step < 9: continue
+        if any(0 < (c - i) % n < (j - i) % n for c in cors): continue
+        brk.setdefault(i, 's'); brk.setdefault(j, 's'); lines.add((i, j))
+    if not brk:
+        k = max(2, int(round(3 / step)))
+        a = P - np.roll(P, k, 0); b = np.roll(P, -k, 0) - P
+        s = int(np.abs(np.arctan2(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0], (a * b).sum(1))).argmin())  # 가장 곧은 곳에서 시작
+        Q = np.vstack([np.roll(P, -s, 0), P[s:s + 1]])
+        w = min(3, (n - 1) // 2)
+        t = unit(Q[w] - Q[-1 - w])
+        out = []; fit_cubic(Q, t, -t, ctol or tol, out)
+        return [('M', Q[0])] + out, len(out)
+    bk = sorted(brk)
+    secs = []
+    for a_i, c in enumerate(bk):
+        e = bk[(a_i + 1) % len(bk)]
+        idx = np.arange(c, e + 1) if e > c else np.concatenate([np.arange(c, n), np.arange(0, e + 1)])
+        secs.append({'p': Praw[idx].copy(), 'line': (c, e) in lines, 'a': brk[c], 'b': brk[e], 'w': None if wsh is None else wsh[idx].copy(), 'cut0': 0, 'cut1': 0})
+    m = len(secs)
+    if sharpen:                                        # 흐림으로 둥글어진 모서리를 양쪽 접선의 교점으로 되살림
+        for i in range(m):
+            if secs[i]['a'] != 'c': continue
+            A_, B_ = secs[i - 1]['p'], secs[i]['p']    # A_ 끝 == B_ 시작 == 모서리
+            if len(A_) < 12 or len(B_) < 12: continue
+            da = unit(A_[-5] - A_[-min(11, len(A_) - 1)]); db = unit(B_[4] - B_[min(10, len(B_) - 1)])
+            half = 0.5 * math.acos(max(-1.0, min(1.0, float((da * db).sum()))))     # 모서리 안쪽 각의 절반
+            sh = max(0.2, math.sin(half)); cut = 3 if sh > 0.6 else (5 if sh > 0.4 else 7)
+            if len(A_) < cut + 9 or len(B_) < cut + 9: cut = 3
+            ca, dA = side_line(A_[::-1], cut); cb, dB = side_line(B_, cut)
+            X = line_isect(ca, dA, cb, dB)
+            if X is None or math.hypot(*(X - B_[0])) > min(6.5, 2.4 / sh): continue
+            secs[i - 1]['p'] = np.vstack([A_[:-cut], X]); secs[i]['p'] = np.vstack([X, B_[cut:]])
+            for S_, sl in ((secs[i - 1], slice(None, -cut + 1 if cut > 1 else None)), (secs[i], slice(cut - 1, None))):
+                if S_['w'] is not None: S_['w'] = S_['w'][sl]
+    if polish > 0:                                     # 모서리를 되살린 뒤에, 끝점은 고정하고 사이만 다듬는다
+        for S in secs:
+            if not S['line'] and len(S['p']) >= 5:
+                fine = smooth_open(S['p'], polish / step); w_ = S['w']
+                if w_ is not None and len(w_) == len(fine) and w_.min() < 0.95:
+                    fine = fine * w_[:, None] + smooth_open(S['p'], soft_polish / step) * (1 - w_[:, None])
+                S['p'] = fine
+    for i in range(m):                                 # 거의 수평·수직인 직선은 정확히 수평·수직으로
+        S = secs[i]
+        if not S['line']: continue
+        p, q = S['p'][0].copy(), S['p'][-1].copy(); d = q - p; L = math.hypot(*d)
+        if L < 1e-6: continue
+        if L < 50: continue
+        if abs(d[1]) < 0.009 * L: y = (p[1] + q[1]) / 2; p[1] = q[1] = y
+        elif abs(d[0]) < 0.009 * L: x = (p[0] + q[0]) / 2; p[0] = q[0] = x
+        else: continue
+        S['p'][0] = p; S['p'][-1] = q; secs[i - 1]['p'][-1] = p; secs[(i + 1) % m]['p'][0] = q
+    if shapes and m >= 3:                              # 직선-원호-직선 = 둥근 모서리: 두 직선에 정확히 접하는 원호로
+        for i in range(m):
+            S = secs[i]; pv, nx = secs[i - 1], secs[(i + 1) % m]
+            if S['line'] or not (pv['line'] and nx['line']) or S['a'] != 's' or S['b'] != 's' or pv is nx: continue
+            arc = fit_arc(S['p'], tol * 1.6)
+            if not arc: continue
+            d1 = unit(pv['p'][-1] - pv['p'][0]); d2 = unit(nx['p'][-1] - nx['p'][0])
+            X = line_isect(pv['p'][0], d1, nx['p'][-1], d2)
+            cosv = float((d1 * d2).sum())
+            if cosv < -0.985 and abs(abs(arc[4]) - math.pi) < 0.35:      # 평행한 두 직선 사이의 반원 (알약 모양 끝)
+                Cc = np.array([arc[0], arc[1]]); n1 = np.array([-d1[1], d1[0]])
+                e1 = float(((pv['p'][0] - Cc) * n1).sum()); e2 = float(((nx['p'][-1] - Cc) * n1).sum())
+                if e1 * e2 >= 0: continue
+                C = Cc + n1 * (e1 + e2) / 2.0; r = abs(e1 - e2) / 2.0
+                T1 = C + n1 * (r if e1 > 0 else -r); T2 = C - n1 * (r if e1 > 0 else -r)
+                lim = min(6.0, max(2.2, 0.14 * r))
+                if abs(r - arc[2]) > 1.2 or math.hypot(*(T1 - S['p'][0])) > lim or math.hypot(*(T2 - S['p'][-1])) > lim: continue
+                a0 = math.atan2(T1[1] - C[1], T1[0] - C[0])
+                S['fillet'] = (C[0], C[1], r, a0, math.pi if arc[4] > 0 else -math.pi)
+                pv['p'][-1] = T1; S['p'] = np.vstack([T1, T2]); nx['p'][0] = T2
+                continue
+            if X is None or cosv > 0.94 or cosv < -0.94: continue
+            th = math.acos(max(-1.0, min(1.0, -cosv)))          # 두 직선 사이 안쪽 각
+            r = arc[2]; L = r / math.tan(th / 2.0)
+            T1 = X - d1 * L; T2 = X + d2 * L
+            lim = min(6.0, max(2.2, 0.14 * r))
+            if math.hypot(*(T1 - S['p'][0])) > lim or math.hypot(*(T2 - S['p'][-1])) > lim: continue
+            if ((T1 - pv['p'][0]) * d1).sum() < 6 or ((nx['p'][-1] - T2) * d2).sum() < 6: continue
+            bis = unit(unit(T1 - X) + unit(T2 - X)); C = X + bis * (r / math.sin(th / 2.0))
+            a0 = math.atan2(T1[1] - C[1], T1[0] - C[0]); a1 = math.atan2(T2[1] - C[1], T2[0] - C[0])
+            dt = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
+            S['fillet'] = (C[0], C[1], r, a0, dt)
+            pv['p'][-1] = T1; S['p'] = np.vstack([T1, T2]); nx['p'][0] = T2
+    cmds = [('M', secs[0]['p'][0])]; nseg = 0
+    for i in range(m):
+        S = secs[i]; pts = S['p']
+        if len(pts) < 2: continue
+        if S.get('fillet'):
+            f = S['fillet']; out = arc_cubics(f[0], f[1], f[2], f[2], 0.0, f[3], f[4]); out[-1] = ('C', out[-1][1], out[-1][2], pts[-1])
+            cmds += out; nseg += len(out); continue
+        if S['line']:
+            cmds.append(('L', pts[-1])); nseg += 1; continue
+        pv, nx = secs[i - 1], secs[(i + 1) % m]
+        t1 = unit(pv['p'][-1] - pv['p'][0]) if (pv['line'] and S['a'] == 's') else end_tan(pts, True)
+        t2 = unit(nx['p'][0] - nx['p'][-1]) if (nx['line'] and S['b'] == 's') else end_tan(pts, False)
+        arc = fit_arc(pts, tol) if shapes else None
+        if arc:                                                    # 이웃과 접선이 맞을 때만 원호로 (꺾임 방지)
+            sg = 1.0 if arc[4] > 0 else -1.0
+            ta = np.array([-math.sin(arc[3]), math.cos(arc[3])]) * sg; e_ = arc[3] + arc[4]
+            tb = -np.array([-math.sin(e_), math.cos(e_)]) * sg
+            if (S['a'] == 's' and float((ta * t1).sum()) < 0.99995) or (S['b'] == 's' and float((tb * t2).sum()) < 0.99995): arc = None
+        if arc:
+            out = arc_cubics(arc[0], arc[1], arc[2], arc[2], 0.0, arc[3], arc[4])
+            out[-1] = ('C', out[-1][1], out[-1][2], pts[-1])           # 끝점은 이웃 구간과 정확히 맞춤
+        else:
+            out = []; fit_cubic(pts, t1, t2, ctol or tol, out)
+        cmds += out; nseg += len(out)
+    return cmds, nseg
+
+# ---------------------------------------------------------------- svg writer
+def num(v):
+    s = '%.1f' % v
+    if s.endswith('.0'): s = s[:-2]
+    if s.startswith('0.'): s = s[1:]
+    elif s.startswith('-0.'): s = '-' + s[2:]
+    return s if s not in ('', '-') else '0'
+
+def join(vals):
+    out = ''
+    for v in vals:
+        s = num(v)
+        if out and not s.startswith('-') and not (s.startswith('.') and '.' in out.split(' ')[-1].split('-')[-1]): out += ' '
+        out += s
+    return out
+
+def path_d(cmds, sx):
+    """상대 좌표(반올림 오차가 쌓이지 않게 반올림한 절대값의 차이로)"""
+    r = lambda p: (round(float(p[0]) * sx, 1), round(float(p[1]) * sx, 1))
+    d = ''; cur = (0.0, 0.0)
+    for c in cmds:
+        if c[0] == 'M':
+            p = r(c[1]); d += 'M' + join(p); cur = p
+        elif c[0] == 'L':
+            p = r(c[1])
+            if p == cur: continue
+            if p[1] == cur[1]: d += 'h' + join([p[0] - cur[0]])
+            elif p[0] == cur[0]: d += 'v' + join([p[1] - cur[1]])
+            else: d += 'l' + join([p[0] - cur[0], p[1] - cur[1]])
+            cur = p
+        elif c[0] == 'C':
+            a, b, p = r(c[1]), r(c[2]), r(c[3])
+            d += 'c' + join([a[0] - cur[0], a[1] - cur[1], b[0] - cur[0], b[1] - cur[1], p[0] - cur[0], p[1] - cur[1]]); cur = p
+        elif c[0] == 'A':
+            p = r(c[5])
+            d += 'A%s %s %s 1 %d %s %s' % (num(c[1] * sx), num(c[2] * sx), num(c[3]), c[4], num(p[0]), num(p[1])); cur = p
+    return d + 'z'
+
+# ---------------------------------------------------------------- main pipeline
+PRESETS = {   # 세밀함: 단순(색·조각 적게, 매끈) · 보통 · 세밀(명암 띠까지)
+    'simple': {'maxColors': 8, 'mergeDE': 10.0, 'minArea': 60, 'softArea': 900, 'tol': 1.1, 'smooth': 9, 'softDE': 18.0},
+    'normal': {'maxColors': 16, 'mergeDE': 7.0, 'minArea': 28, 'softArea': 520, 'tol': 0.85, 'smooth': 7, 'softDE': 14.0},
+    'rich':   {'maxColors': 28, 'mergeDE': 5.0, 'minArea': 16, 'softArea': 260, 'tol': 0.7, 'smooth': 5, 'softDE': 10.0},
+}
+
+def vectorize(src, opt):
+    opt = dict(PRESETS.get(str(opt.get('detail') or 'normal'), PRESETS['normal']), **{k: v for k, v in opt.items() if v is not None})
+    t0 = time.time(); rng = np.random.default_rng(7)
+    im = Image.open(src).convert('RGBA')
+    S = int(opt.get('work') or 2048)
+    W0, H0 = im.size
+    if max(im.size) > S:
+        k = S / max(im.size); im = im.resize((max(1, round(im.size[0] * k)), max(1, round(im.size[1] * k))), Image.LANCZOS)
+    W, H = im.size; unitpx = max(0.4, max(W, H) / 2048.0)          # 작은 그림에서도 기준값이 너무 작아지지 않게
+    arr = np.asarray(im); alpha = arr[..., 3]
+    ok = alpha >= 128
+    if not ok.any(): return None, {'error': 'empty'}
+    if ok.all() and not opt.get('keepWhite'):                       # 투명 없는 그림: 가장자리 흰 바탕은 비움
+        pass
+    med = int(opt.get('denoise', 3))
+    rgbim = im.convert('RGB')
+    if med >= 3: rgbim = rgbim.filter(ImageFilter.MedianFilter(med))
+    rgb = np.asarray(rgbim)
+    lab = rgb2lab(rgb)
+    mx = np.asarray(rgbim.filter(ImageFilter.MaxFilter(3))).astype(np.int16); mn = np.asarray(rgbim.filter(ImageFilter.MinFilter(3))).astype(np.int16)
+    flat = (mx - mn).sum(-1) < 26
+    # 1) 팔레트
+    pal_in = [h for h in (opt.get('palette') or []) if isinstance(h, str) and len(h) == 7 and h[0] == '#']
+    maxc = int(opt.get('maxColors') or 16)
+    if pal_in:
+        cols = np.array([unhex(h) for h in pal_in][:maxc], np.float32); cen = rgb2lab(cols)
+    else:
+        cen, cols = build_palette(rgb, lab, ok, flat, maxc, float(opt.get('mergeDE', 7.0)), rng)
+    K = len(cen)
+    # 2) 라벨 (0 = 투명)
+    lbl = np.zeros((H, W), np.uint8)
+    lbl[ok] = nearest(lab[ok], cen) + 1
+    # 2b) 경계에만 얇게 끼는 '섞인 색'(두 색 사이 중간색)을 팔레트에서 뺀다 → 선 가장자리에 띠·혹이 생기지 않는다
+    if not pal_in:
+        for _ in range(4):
+            K = len(cen)
+            if K <= 2: break
+            thick = np.zeros(K); cntk = np.zeros(K)
+            for k in range(K):
+                m = lbl == k + 1; a_ = float(m.sum()); cntk[k] = a_
+                if a_ == 0: continue
+                thick[k] = 2.0 * a_ / (float((m[:, 1:] != m[:, :-1]).sum() + (m[1:] != m[:-1]).sum()) + 1)
+            drop = []
+            for c in np.argsort(thick):
+                if cntk[c] == 0: drop.append(int(c)); continue
+                if thick[c] >= 6.0 * unitpx: break
+                if thick[c] < 1.8 * unitpx: drop.append(int(c)); continue
+                mix = False; mc = lbl == c + 1; nearc = {}
+                def near_(q):
+                    if q not in nearc: nearc[q] = dil(lbl == q + 1, max(2, int(round(3 * unitpx))))
+                    return nearc[q]
+                for a_i in range(K):
+                    if mix: break
+                    if a_i == c or thick[a_i] < thick[c] * 1.6 or a_i in drop: continue
+                    for b_i in range(a_i + 1, K):
+                        if b_i == c or thick[b_i] < thick[c] * 1.6 or b_i in drop: continue
+                        d = cen[b_i] - cen[a_i]; dd = float((d * d).sum())
+                        if dd < 15 * 15: continue
+                        t_ = float(((cen[c] - cen[a_i]) * d).sum()) / dd
+                        if 0.03 < t_ < 0.97 and float(np.sqrt((((cen[a_i] + d * t_) - cen[c]) ** 2).sum())) < 7.5:
+                            if float((mc & near_(a_i) & near_(b_i)).sum()) > 0.6 * cntk[c]: mix = True; break   # 실제로 두 색 사이에 끼어 있을 때만
+                if mix: drop.append(int(c))
+            if not drop: break
+            keep = [k for k in range(K) if k not in drop]
+            cen, cols = cen[keep], cols[keep]
+            lbl[ok] = nearest(lab[ok], cen) + 1
+        K = len(cen)
+    # 3) 번진 테(두 색 사이 중간색 1~2px)를 옆의 진짜 색으로: 근처에 '속(3x3 전부 같은 색)'이 없는 라벨은 테로 본다
+    for _ in range(2):
+        near = np.zeros((K + 1, H, W), bool)
+        for k in range(1, K + 1):
+            m = lbl == k
+            if m.any(): near[k] = dil(ero(m, 1), 2)
+        own = np.take_along_axis(near, lbl[None].astype(np.int64), 0)[0]
+        orphan = ok & ~own
+        if not orphan.any(): break
+        oy, ox = np.nonzero(orphan)
+        cand = near[1:, oy, ox].T                                   # (n, K)
+        d = ((lab[oy, ox][:, None, :] - cen[None]) ** 2).sum(-1)
+        d = np.where(cand, d, 1e12)
+        has = cand.any(1)
+        lbl[oy[has], ox[has]] = d[has].argmin(1) + 1
+    # 3b) 비슷한 색끼리의 경계만 고르게 다듬는다 (명암 띠의 우글거림 정리). 또렷한 경계는 건드리지 않는다.
+    DE = np.full((K + 1, K + 1), 999.0, np.float32)
+    DE[1:, 1:] = np.sqrt(((cen[:, None] - cen[None]) ** 2).sum(-1))
+    soft = float(opt.get('softDE', 14.0)); sm = int(opt.get('smooth', 7)) | 1
+    if sm >= 3 and soft > 0:
+        for _ in range(2):
+            M = np.asarray(Image.fromarray(lbl, 'L').filter(ImageFilter.ModeFilter(sm)))
+            ch = ok & (M > 0) & (M != lbl) & (DE[lbl, M] < soft)
+            if not ch.any(): break
+            lbl[ch] = M[ch]
+    # 4) 자잘한 조각 지우기: 작은 덩어리는 둘러싼 색으로. 색 차이가 작을수록 더 큰 덩어리까지 지운다.
+    min_area = float(opt.get('minArea') or 28) * unitpx * unitpx
+    big_area = float(opt.get('softArea') or 520) * unitpx * unitpx
+    soft_pair = float(opt.get('softDE', 14.0))
+    for _ in range(2):
+        changed = 0
+        for k in range(1, K + 1):
+            m = lbl == k
+            if not m.any(): continue
+            for P in trace_mask(m):
+                a = area(P)
+                if 0 < a < big_area:
+                    x0, y0 = np.floor(P.min(0)).astype(int) - 2; x1, y1 = np.ceil(P.max(0)).astype(int) + 3
+                    x0, y0 = max(x0, 0), max(y0, 0); x1, y1 = min(x1, W), min(y1, H)
+                    sub = lbl[y0:y1, x0:x1]
+                    pm = Image.new('L', (x1 - x0, y1 - y0), 0)
+                    ImageDraw.Draw(pm).polygon([(float(x) - x0 - 0.5, float(y) - y0 - 0.5) for x, y in P], fill=255, outline=255)
+                    inside = (np.asarray(pm) > 127) & (sub == k)
+                    ring = dil(inside, 1) & ~inside
+                    nb = sub[ring]; nb = nb[nb != k]
+                    if len(nb) == 0: continue
+                    v = np.bincount(nb, minlength=K + 1); v0 = v.copy(); v0[0] = 0
+                    tgt = int(v0.argmax()) if v0.max() > 0 else 0
+                    if tgt and DE[k, tgt] >= soft_pair:                 # 비슷한 색 이웃이 옆에 있으면 그쪽으로 묶는다: 가는 획(입·눈썹)의 진한 테가
+                        vs = np.where(DE[k] < soft_pair, v0, 0)         # 조각으로 남아 '다른 색 혹'이 되던 것 (테는 바깥 색과 더 넓게 닿아서 바깥 색이 이웃 1등이 된다)
+                        if vs.max() >= max(3, 0.08 * len(nb)): tgt = int(vs.argmax())
+                    if tgt == 0:
+                        if a >= min_area or v[0] < len(nb) * 0.6: continue
+                    elif a >= min_area:
+                        de = float(DE[k, tgt])                      # ΔE 8 이하면 big_area까지, 26 이상이면 min_area까지만
+                        lim = min_area + (big_area - min_area) * max(0.0, min(1.0, (26.0 - de) / 18.0)) ** 2
+                        if a >= lim: continue
+                    sub[inside] = tgt; changed += 1
+        if not changed: break
+    ok = lbl > 0
+    # 4b) 투명이 없는 그림: 테두리를 두른 한 가지 바탕색(흰 종이 등)은 배경으로 보고 비운다 (dropBg:false면 그대로 둠)
+    bg_dropped = None
+    if opt.get('dropBg', True) and bool((alpha >= 128).all()):
+        bl = np.concatenate([lbl[0], lbl[-1], lbl[:, 0], lbl[:, -1]]); bc = np.bincount(bl, minlength=K + 1)
+        bk = int(bc.argmax())
+        if bk > 0 and bc[bk] >= 0.92 * len(bl):
+            m = np.zeros((H + 2, W + 2), bool); m[1:-1, 1:-1] = lbl == bk; m[0] = m[-1] = True; m[:, 0] = m[:, -1] = True   # 테두리로 한 덩어리로 이음
+            big = max(trace_mask(m), key=lambda P: area(P), default=None)
+            if big is not None:
+                outer = Image.new('L', (W + 2, H + 2), 0); ImageDraw.Draw(outer).polygon([(float(x) - 0.5, float(y) - 0.5) for x, y in big], fill=255)
+                kill = (np.asarray(outer)[1:-1, 1:-1] > 127) & (lbl == bk)
+                # 바깥 고리 안쪽의 같은 색 섬(구멍 속 흰 면)은 남긴다: 테두리에서 이어진 것만 지움
+                inner_ = [P for P in trace_mask(m) if area(P) < 0]
+                if inner_:
+                    hol = Image.new('L', (W + 2, H + 2), 0); dh = ImageDraw.Draw(hol)
+                    for P in inner_: dh.polygon([(float(x) - 0.5, float(y) - 0.5) for x, y in P], fill=255)
+                    kill &= ~(np.asarray(hol)[1:-1, 1:-1] > 127)
+                lbl[kill] = 0; bg_dropped = hexof(cols[bk - 1]); ok = lbl > 0
+                arr = arr.copy(); arr[..., 3] = np.where(kill, 0, arr[..., 3]); alpha = arr[..., 3]
+    if not ok.any(): return None, {'error': 'empty'}
+    if opt.get('debugLabels'):
+        pc = np.vstack([[255, 0, 255], cols]).astype(np.uint8); Image.fromarray(pc[lbl], 'RGB').save(opt['debugLabels'])
+    # 5) 층 순서: 두꺼운 면이 아래, 가는 선이 위
+    info = []
+    for k in range(1, K + 1):
+        m = lbl == k; a = int(m.sum())
+        if a == 0: continue
+        per = float((m[:, 1:] != m[:, :-1]).sum() + (m[1:] != m[:-1]).sum()) + 1
+        info.append({'k': k, 'area': a, 'thick': 2.0 * a / per, 'L': float(cen[k - 1][0])})
+    # 외곽선 색 = 실루엣 테두리를 가장 많이 차지하는 어두운 색 (스티커·만화체). 없으면 선 층 없음.
+    edge = ok & dil(~ok, 1)
+    ec = np.bincount(lbl[edge], minlength=K + 1).astype(np.float64); es = max(1.0, ec.sum())
+    line_thick = float(opt.get('lineThick') or 15) * unitpx
+    darkest = min(info, key=lambda t: t['L'])
+    for t in info:
+        t['edge'] = float(ec[t['k']] / es)
+        t['line'] = bool(t['L'] < 52 and (t['edge'] > 0.45 or (t['thick'] < line_thick and t['L'] <= darkest['L'] + 10)))
+    if opt.get('lines') is False:
+        for t in info: t['line'] = False
+    info.sort(key=lambda t: (t['line'], -t['thick']))
+    order = [t['k'] for t in info]
+    rank = np.zeros(K + 1, np.int32)
+    for i, k in enumerate(order): rank[k] = i + 1
+    rk = rank[lbl]                                                  # 0 = 투명, 1.. = 아래→위
+    # 6) 층 마스크: 자기 색 + (위층 밑으로 깔기) — 색 사이 틈이 생기지 않고, 면은 단순한 덩어리가 된다
+    tol = float(opt.get('tol') or 0.85) * unitpx
+    blur = float(opt.get('blur', 0.6)) * max(1.0, unitpx)
+    a4 = arr.astype(np.float32); af = a4[..., 3:4] / 255.0
+    V4 = np.concatenate([a4[..., :3] * af, a4[..., 3:4]], -1)        # 투명 쪽은 (0,0,0,0)으로 모이게
+    keep = max(2, int(round(float(opt.get('keepAway') or 2) * unitpx)))
+    trap = max(2, int(round(float(opt.get('trap') or 5) * unitpx)))
+    hb = float(opt.get('hiddenBlur', 2.2)) * max(1.0, unitpx)
+    # 실루엣 덩어리마다 '맨 아래 층'을 정한다: 그 층은 덩어리 전체(가장자리 안쪽)를 깐다 → 위 모양이 다듬어지며 줄어도 투명 구멍이 생기지 않는다
+    comp = Image.new('I', (W, H), 0); dr = ImageDraw.Draw(comp); cid = 0
+    for P in trace_mask(ok):
+        if area(P) > 0:
+            cid += 1; dr.polygon([(float(x) - 0.5, float(y) - 0.5) for x, y in P], fill=cid, outline=cid)
+    comp = np.asarray(comp); minrank = np.zeros(cid + 1, np.int32)
+    for i in range(len(info), 0, -1):
+        u = np.unique(comp[rk == i]); minrank[u[u > 0]] = i
+    base_of = minrank[comp]; inner = ok & ~dil_round(~ok, keep)
+    pal4 = np.zeros((K + 2, 4), np.float32); pal4[1:K + 1, :3] = cols[:K]; pal4[1:K + 1, 3] = 255.0     # 0 = 투명
+    layers = []
+    for i, t in enumerate(info, 1):
+        own = rk == i
+        if i < len(info):
+            # 쌓기: 자기 색 + 위층 밑으로 조금 깔기(둘러싸인 구멍은 통째로). 아래층·투명 근처는 깔지 않아 경계에 다른 색이 비치지 않는다.
+            upper = rk > i
+            filled = fill_loops((H, W), trace_mask(own))
+            mask = own | (upper & (dil_round(own, trap) | filled) & ~dil(rk < i, keep)) | (inner & (base_of == i) & upper)
+        else: mask = own
+        if opt.get('soft', True):
+            F, band, shp = soft_field(mask, own, rk < i, V4, lbl, pal4, t['k'])
+            loops = trace_field(F, blur=blur, band=band, hidden_blur=hb)
+            t['sharp'] = dil(shp, 2) & ~dil(band & ~shp, 1)        # 또렷한 보이는 경계만 True (명암 띠·위층 밑에 숨는 경계는 False → 모서리·직선을 찾지 않고 부드럽게)
+        else: loops = trace_mask(mask, blur=max(blur, 0.9))
+        t['loops'] = [P for P in loops if abs(area(P)) >= min_area * 0.8]
+        layers.append(t)
+    # 7) 곡선 맞춤 + 크기 맞추기
+    budget = int(opt.get('maxBytes') or 0)
+    sx = 1.0
+    best = None
+    dbg = [] if opt.get('debugSvg') else None
+    for attempt in range(5):
+        parts = []; nodes = 0; npaths = 0
+        if dbg is not None: dbg.clear()
+        for t in layers:
+            ds = []
+            for P in t['loops']:
+                cmds, ns = fit_loop(P, tol, shapes=opt.get('shapes', True), sharpen=opt.get('sharpen', True), polish=float(opt.get('polish', 1.6)) * unitpx,
+                                    sharp=t.get('sharp'), soft_polish=float(opt.get('softPolish', 4.5)) * unitpx)
+                ds.append(path_d(cmds, sx)); nodes += ns
+                if dbg is not None: dbg.append((hexof(cols[t['k'] - 1]), ds[-1], cmds))
+            if not ds: continue
+            col = hexof(cols[t['k'] - 1]); cls = 'line' if t['line'] else 'fill'
+            parts.append((cls, '<path fill="%s" d="%s"/>' % (col, ''.join(ds)))); npaths += 1
+        fa = ''.join(p for c, p in parts if c == 'fill'); li = ''.join(p for c, p in parts if c == 'line')
+        body = ('<g id="faces">%s</g>' % fa if fa else '') + ('<g id="lines">%s</g>' % li if li else '')   # 면은 아래, 선은 위
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="%d" height="%d">%s</svg>' % (W, H, max(W, W0), max(H, H0), body)
+        n = len(svg.encode('utf-8'))
+        best = (svg, n, nodes, npaths)
+        if not budget or n <= budget: break
+        tol *= 1.35
+    if dbg is not None:
+        o = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d">' % (W, H)]
+        for col, d, cmds in dbg: o.append('<path d="%s" fill="%s" fill-opacity=".55" stroke="#000" stroke-width=".35"/>' % (d, col))
+        for col, d, cmds in dbg:
+            for c in cmds:
+                p = c[-1]; kind = c[0]
+                o.append('<circle cx="%.1f" cy="%.1f" r="%s" fill="%s"/>' % (p[0], p[1], '1.1', '#e0f' if kind == 'L' else ('#0a0' if kind == 'M' else '#06f')))
+        o.append('</svg>'); open(opt['debugSvg'], 'w', encoding='utf-8').write(''.join(o))
+    meta = {'bytes': best[1], 'colors': len(layers), 'nodes': best[2], 'paths': best[3], 'w': W, 'h': H, 'tol': round(tol, 2),
+            'palette': [hexof(cols[t['k'] - 1]) for t in layers], 'lines': [hexof(cols[t['k'] - 1]) for t in layers if t['line']],
+            'sec': round(time.time() - t0, 1), 'engine': VERSION, 'detail': str(opt.get('detail') or 'normal'), 'bg': bg_dropped}
+    return best[0], meta
+
+def harmonize(paths, de=12.0):
+    """세트 색 맞추기: 여러 SVG에서 거의 같은 색(그림마다 조금씩 다르게 읽힌 보라·검정·흰색)을 한 가지 값으로 통일한다.
+    한 그림 안에 같이 있는 두 색은 일부러 나눈 색이므로 절대 합치지 않는다(명암 단계 보존). 거의 흰색은 #FFFFFF로.
+    -> {'palette': [...], 'changed': n, 'map': {옛색: 새색}}"""
+    import re
+    pat = re.compile(r'fill="(#[0-9A-Fa-f]{6})"')
+    files = {}; where = {}
+    for fi, p in enumerate(paths):
+        try:
+            with open(p, encoding='utf-8') as f: t = f.read()
+        except Exception: continue
+        files[p] = t
+        for h in set(m.upper() for m in pat.findall(t)): where.setdefault(h, set()).add(fi)
+    if not where: return {'palette': [], 'changed': 0, 'map': {}}
+    cl = [{'m': [h], 'f': set(fs), 'lab': rgb2lab(np.array([unhex(h)], np.float32))[0].astype(np.float64), 'w': float(len(fs))} for h, fs in where.items()]
+    while len(cl) > 1:
+        L = np.array([c['lab'] for c in cl]); D = np.sqrt(((L[:, None] - L[None]) ** 2).sum(-1))
+        dark = np.maximum(L[:, None, 0], L[None, :, 0]) < 32
+        D = np.where(dark, D / 1.7, D); best = None
+        for i, j in zip(*np.nonzero(np.triu(D < de, 1))):
+            if cl[i]['f'] & cl[j]['f']: continue                 # 같은 그림에 함께 있는 색은 합치지 않음
+            if best is None or D[i, j] < best[0]: best = (D[i, j], int(i), int(j))
+        if best is None: break
+        _, i, j = best; a, b = cl[i], cl[j]; w = a['w'] + b['w']
+        a['lab'] = (a['lab'] * a['w'] + b['lab'] * b['w']) / w; a['w'] = w; a['m'] += b['m']; a['f'] |= b['f']; del cl[j]
+    mp = {}
+    for c in cl:
+        labs = {h: rgb2lab(np.array([unhex(h)], np.float32))[0] for h in c['m']}
+        rep_ = min(c['m'], key=lambda h: (float(((labs[h] - c['lab']) ** 2).sum()), h))   # 실제로 있던 색 중 가운데 것
+        if min(unhex(rep_)) >= 248: rep_ = '#FFFFFF'
+        for h in c['m']: mp[h] = rep_
+    changed = 0
+    for p, t in files.items():
+        t2 = pat.sub(lambda m: 'fill="%s"' % mp.get(m.group(1).upper(), m.group(1).upper()), t)
+        if t2 != t:
+            tmp = p + '.part'
+            with open(tmp, 'w', encoding='utf-8') as f: f.write(t2)
+            os.replace(tmp, p); changed += 1
+    cl.sort(key=lambda c: -c['w']); pal = []
+    for c in cl:
+        if mp[c['m'][0]] not in pal: pal.append(mp[c['m'][0]])
+    return {'palette': pal, 'changed': changed, 'map': {k: v for k, v in mp.items() if k != v}}
+
+def run(src, opt):
+    """크기 제한(maxBytes)을 넘으면 점점 단순하게 다시: 곡선 허용 오차 → 조각 기준 → 세밀함 한 단계 아래 → 색 수"""
+    budget = int(opt.get('maxBytes') or 0)
+    svg, meta = vectorize(src, opt)
+    if svg is None or not budget or meta['bytes'] <= budget: return svg, meta
+    base = dict(PRESETS.get(str(opt.get('detail') or 'normal'), PRESETS['normal']), **opt)
+    steps = [
+        {'tol': base['tol'] * 1.35, 'minArea': base['minArea'] * 1.8, 'softArea': base['softArea'] * 1.8},
+        dict(PRESETS['simple'], detail='simple'),
+        dict(PRESETS['simple'], detail='simple', maxColors=6, tol=1.5, minArea=120, softArea=1600),
+        dict(PRESETS['simple'], detail='simple', maxColors=4, tol=2.0, minArea=200, softArea=2400),
+    ]
+    best = (svg, meta)
+    for st in steps:
+        o = dict(opt); o.update(st)
+        s2, m2 = vectorize(src, o)
+        if s2 is None: continue
+        m2['simplified'] = True
+        if m2['bytes'] < best[1]['bytes']: best = (s2, m2)
+        if m2['bytes'] <= budget: break
+    return best
+
+
+# ---------------------------------------------------------------- bake: 벡터로 다시 구운 PNG (vec-2.4)
+# 작은 원본을 크게 키운 플랫 일러스트는 선이 뭉개지고 면에 얼룩이 남는다. 벡터로 딴 모양을 원하는 크기로 다시 칠하면 선이 또렷하고 면이 고르다.
+# 질감·그라데이션이 있는 그림(수채, 크레용, 명암)은 벡터로 바꾸면 달라지므로, 구운 결과가 원본과 충분히 같을 때만 바꿔 쓴다.
+import re as _re
+from PIL import ImageChops
+_TOK = _re.compile(r'([MmLlHhVvCcAaZz])|(-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)')
+
+def _arc_pts(p0, rx, ry, rot, large, sweep, p1, step):
+    """SVG 타원 호(끝점 표기) → 점들"""
+    x0, y0 = p0; x1, y1 = p1; rx, ry = abs(rx), abs(ry)
+    if rx < 1e-6 or ry < 1e-6 or (x0 == x1 and y0 == y1): return [p1]
+    ph = math.radians(rot); co, si = math.cos(ph), math.sin(ph)
+    dx, dy = (x0 - x1) / 2, (y0 - y1) / 2
+    xp, yp = co * dx + si * dy, -si * dx + co * dy
+    lam = xp * xp / (rx * rx) + yp * yp / (ry * ry)
+    if lam > 1: rx *= math.sqrt(lam); ry *= math.sqrt(lam)
+    den = rx * rx * yp * yp + ry * ry * xp * xp
+    co2 = math.sqrt(max(0.0, (rx * rx * ry * ry - den) / den)) if den > 1e-12 else 0.0
+    if bool(large) == bool(sweep): co2 = -co2
+    cxp, cyp = co2 * rx * yp / ry, -co2 * ry * xp / rx
+    cx, cy = co * cxp - si * cyp + (x0 + x1) / 2, si * cxp + co * cyp + (y0 + y1) / 2
+    ang = lambda ux, uy: math.atan2(uy, ux)
+    t0 = ang((xp - cxp) / rx, (yp - cyp) / ry); t1 = ang((-xp - cxp) / rx, (-yp - cyp) / ry); dt = t1 - t0
+    if sweep and dt < 0: dt += 2 * math.pi
+    if not sweep and dt > 0: dt -= 2 * math.pi
+    n = max(6, min(400, int(math.ceil(abs(dt) * max(rx, ry) / max(step, 1e-3)))))
+    out = []
+    for k in range(1, n + 1):
+        t = t0 + dt * k / n; ex, ey = rx * math.cos(t), ry * math.sin(t)
+        out.append((cx + co * ex - si * ey, cy + si * ex + co * ey))
+    out[-1] = p1
+    return out
+
+def _parse_d(d, step):
+    """이 엔진이 쓰는 path 명령(M l h v c A z)만 읽어 닫힌 다각형들로 편다. step = 곡선을 펴는 간격(원본 좌표)"""
+    toks = [(m.group(1), m.group(2)) for m in _TOK.finditer(d)]
+    subs = []; cur = None; pos = (0.0, 0.0); i = 0; cmd = None
+    def nums(k):
+        nonlocal i
+        v = [float(toks[i + j][1]) for j in range(k)]; i += k; return v
+    while i < len(toks):
+        if toks[i][0]: cmd = toks[i][0]; i += 1
+        if cmd in 'Zz':
+            if cur and len(cur) > 2: subs.append(cur)
+            cur = None; continue
+        if cmd == 'M':
+            x, y = nums(2); pos = (x, y)
+            if cur and len(cur) > 2: subs.append(cur)
+            cur = [pos]; cmd = 'L'
+        elif cmd == 'm':
+            x, y = nums(2); pos = (pos[0] + x, pos[1] + y)
+            if cur and len(cur) > 2: subs.append(cur)
+            cur = [pos]; cmd = 'l'
+        elif cmd == 'L': x, y = nums(2); pos = (x, y); cur.append(pos)
+        elif cmd == 'l': x, y = nums(2); pos = (pos[0] + x, pos[1] + y); cur.append(pos)
+        elif cmd == 'H': pos = (nums(1)[0], pos[1]); cur.append(pos)
+        elif cmd == 'h': pos = (pos[0] + nums(1)[0], pos[1]); cur.append(pos)
+        elif cmd == 'V': pos = (pos[0], nums(1)[0]); cur.append(pos)
+        elif cmd == 'v': pos = (pos[0], pos[1] + nums(1)[0]); cur.append(pos)
+        elif cmd in 'Cc':
+            v = nums(6)
+            if cmd == 'c': v = [v[0] + pos[0], v[1] + pos[1], v[2] + pos[0], v[3] + pos[1], v[4] + pos[0], v[5] + pos[1]]
+            b0, b1, b2, b3 = pos, (v[0], v[1]), (v[2], v[3]), (v[4], v[5])
+            ln = math.hypot(b1[0] - b0[0], b1[1] - b0[1]) + math.hypot(b2[0] - b1[0], b2[1] - b1[1]) + math.hypot(b3[0] - b2[0], b3[1] - b2[1])
+            n = max(3, min(96, int(math.ceil(ln / max(step, 1e-3)))))
+            for k in range(1, n + 1):
+                u = k / n; w = 1 - u
+                cur.append((w * w * w * b0[0] + 3 * w * w * u * b1[0] + 3 * w * u * u * b2[0] + u * u * u * b3[0], w * w * w * b0[1] + 3 * w * w * u * b1[1] + 3 * w * u * u * b2[1] + u * u * u * b3[1]))
+            pos = b3
+        elif cmd in 'Aa':
+            v = nums(7); end = (v[5], v[6]) if cmd == 'A' else (pos[0] + v[5], pos[1] + v[6])
+            cur.extend(_arc_pts(pos, v[0], v[1], v[2], v[3], v[4], end, step)); pos = end
+        else: raise ValueError('path 명령을 읽지 못했어요: ' + str(cmd))
+    if cur and len(cur) > 2: subs.append(cur)
+    return subs
+
+def svg_shapes(svg):
+    vb = _re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', svg)
+    if not vb: raise ValueError('viewBox가 없어요')
+    return float(vb.group(1)), float(vb.group(2)), [(m.group(1), m.group(2)) for m in _re.finditer(r'<path fill="(#[0-9A-Fa-f]{6})" d="([^"]*)"', svg)]
+
+def bake_raster(svg, outW, outH, ss=4, band=640):
+    """이 엔진의 SVG를 outW×outH RGBA로 칠한다(Pillow만). 가장자리는 ss×ss 겹쳐 그려 매끈하게."""
+    W, H, shapes = svg_shapes(svg)
+    sx, sy = outW / W, outH / H
+    step = 2.0 / max(sx, sy)                          # 결과 그림에서 2px 간격으로 곡선을 편다
+    P = []
+    for col, d in shapes:
+        polys = []
+        for sub in _parse_d(d, step):
+            a = np.asarray(sub, np.float64) * np.array([sx * ss, sy * ss])
+            polys.append((a, float(a[:, 1].min()), float(a[:, 1].max())))
+        if polys: P.append((tuple(unhex(col)) + (255,), polys))
+    out = Image.new('RGBA', (outW, outH), (0, 0, 0, 0))   # 색은 알파를 곱한 값으로 쌓는다(투명과 만나는 가장자리가 어두워지지 않게)
+    for y0 in range(0, outH, band):
+        bh = min(band, outH - y0); top = y0 * ss; bot = (y0 + bh) * ss
+        strip = Image.new('RGBA', (outW, bh), (0, 0, 0, 0))
+        for col, polys in P:
+            use = [a for a, lo, hi in polys if hi >= top and lo <= bot]
+            if not use: continue
+            m = Image.new('1', (outW * ss, bh * ss), 0)
+            for k, a in enumerate(use):
+                pts = [(float(x), float(y) - top) for x, y in a]
+                if k == 0: ImageDraw.Draw(m).polygon(pts, fill=1)
+                else:
+                    t = Image.new('1', m.size, 0); ImageDraw.Draw(t).polygon(pts, fill=1); m = ImageChops.logical_xor(m, t)   # 안쪽 고리는 구멍
+            strip.paste(col, mask=m.convert('L').resize((outW, bh), Image.BOX))
+        out.paste(strip, (0, y0))
+    a = np.asarray(out, np.float32); al = a[..., 3:4]
+    rgb = np.where(al > 0, a[..., :3] * 255.0 / np.maximum(al, 1.0), 0)
+    return Image.fromarray(np.concatenate([np.clip(np.rint(rgb), 0, 255), al], -1).astype(np.uint8), 'RGBA')
+
+def bake_fit(orig, baked, side=900):
+    """구운 그림이 원본과 얼마나 같은가. 질감·그라데이션·잔무늬가 있으면 차이가 크게 나온다."""
+    k = min(1.0, side / max(orig.size)); sz = (max(1, round(orig.size[0] * k)), max(1, round(orig.size[1] * k)))
+    def prep(im):
+        a = np.asarray(im.convert('RGBA').resize(sz, Image.BOX), np.float32); al = a[..., 3:4] / 255.0
+        return a[..., :3] * al + 255.0 * (1 - al), al[..., 0]
+    o, oa = prep(orig); b, ba = prep(baked)
+    d = np.abs(o - b).max(-1)
+    g = np.asarray(Image.fromarray(np.clip(b, 0, 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(5)), np.float32) - np.asarray(Image.fromarray(np.clip(b, 0, 255).astype(np.uint8)).filter(ImageFilter.MinFilter(5)), np.float32)
+    flat = (g.max(-1) < 10) & (oa > 0.98) & (ba > 0.98)          # 구운 그림의 경계에서 2px 이상 떨어진 면 안쪽
+    n = int(flat.sum())
+    if n < 200: return {'ok': False, 'why': 'no flat area'}
+    dv = d[flat]
+    m = {'mean': round(float(dv.mean()), 2), 'p95': round(float(np.percentile(dv, 95)), 1), 'off': round(float((dv > 34).mean()) * 100, 2), 'shape': round(float(np.abs(oa - ba).mean()) * 100, 2), 'inside': round(n / max(1, int((oa > 0.5).sum())) * 100, 1)}
+    # 원본 면 안쪽의 고운 결(종이·크레용 질감). 평평한 그림은 거의 0. 굵은 얼룩·그라데이션은 위의 색 차이(mean·p95)로 걸린다
+    L = orig.convert('L'); Lf = np.asarray(L, np.float32)
+    e = np.asarray(L.filter(ImageFilter.MaxFilter(9)), np.float32) - np.asarray(L.filter(ImageFilter.MinFilter(9)), np.float32)
+    inner = (e < 26) & (np.asarray(orig.getchannel('A').filter(ImageFilter.MinFilter(9))) > 250)
+    body = max(1, int((np.asarray(orig.getchannel('A')) > 128).sum()))
+    m['calm'] = round(float(inner.sum()) / body * 100, 1)
+    if inner.sum() > 500:
+        m['grain'] = round(float((Lf - np.asarray(L.filter(ImageFilter.GaussianBlur(2)), np.float32))[inner].std()), 2)
+    else: m['grain'] = 99.0
+    m['ok'] = bool(m['mean'] <= 2.8 and m['p95'] <= 7.5 and m['off'] <= 0.5 and m['shape'] <= 0.9 and m['inside'] >= 45 and m['calm'] >= 40 and m['grain'] <= 1.8)
+    return m
+
+def lock_colors(svg, lock, tol=16.0):
+    """색 장부 맞추기(2026-12-16): SVG의 면 색을 장부(lock)의 가장 가까운 색 값으로 바꾼다. tol(ΔE)보다 먼 색은 그대로 두고 '장부 밖'으로 알린다.
+    거의 흰색은 장부에 흰색이 있으면 흰색으로. 돌려주는 것: (바뀐 svg, {'snapped': [[from, to, ΔE]], 'off': [hex]})"""
+    lock = [h.upper() for h in lock if isinstance(h, str) and _re.match(r'^#[0-9A-Fa-f]{6}$', h)]
+    if not lock: return svg, {'snapped': [], 'off': []}
+    LL = rgb2lab(np.array([unhex(h) for h in lock], np.float32))
+    fills = sorted(set(m.group(1).upper() for m in _re.finditer(r'fill="(#[0-9A-Fa-f]{6})"', svg)))
+    snapped, off, mp = [], [], {}
+    for f in fills:
+        lab = rgb2lab(np.array([unhex(f)], np.float32))[0]; d = np.sqrt(((LL - lab) ** 2).sum(-1)); j = int(d.argmin()); de = float(d[j])
+        if '#FFFFFF' in lock and lab[0] >= 96.5 and abs(lab[1]) < 3 and abs(lab[2]) < 4: j = lock.index('#FFFFFF'); de = float(d[j])
+        elif de > tol: off.append(f); continue
+        if lock[j] != f: mp[f] = lock[j]; snapped.append([f, lock[j], round(de, 1)])
+    if mp: svg = _re.sub(r'fill="(#[0-9A-Fa-f]{6})"', lambda m: 'fill="%s"' % mp.get(m.group(1).upper(), m.group(1)), svg)
+    return svg, {'snapped': snapped, 'off': off}
+
+def bake(src, dst, opt=None):
+    """src PNG를 벡터로 따서 같은 크기로 다시 칠한다. 원본과 충분히 같으면 dst에 쓰고 True."""
+    opt = dict({'detail': 'rich'}, **(opt or {})); opt.pop('maxBytes', None)
+    lock_ = opt.pop('lock', None); tol_ = opt.pop('lockTol', None)
+    orig = Image.open(src).convert('RGBA')
+    svg, meta = vectorize(src, opt)
+    if svg is None: return {'baked': False, 'why': meta.get('error') or 'vectorize'}
+    out = bake_raster(svg, orig.size[0], orig.size[1])
+    fit = bake_fit(orig, out)
+    r = {'baked': bool(fit.get('ok')), 'fit': fit, 'colors': meta.get('colors'), 'engine': VERSION}
+    if (r['baked'] or opt.get('force')) and lock_:       # 원본과 같은지 확인한 다음에, 색 값만 장부의 값으로 맞춰 다시 칠한다
+        svg2, rep = lock_colors(svg, lock_, float(tol_ or 16.0)); r['lock'] = rep
+        if rep['snapped']: out = bake_raster(svg2, orig.size[0], orig.size[1])
+    if r['baked'] or opt.get('force'):
+        tmp = dst + '.part'; out.save(tmp, 'PNG', dpi=(120, 120), optimize=True)
+        if os.path.exists(dst): os.remove(dst)
+        os.replace(tmp, dst); r['file'] = dst
+    return r
+
+if __name__ == '__main__':
+    if len(sys.argv) > 3 and sys.argv[1] == '--bake':          # vectorize.py --bake <src.png> <dst.png> ['<json>'] : 선이 또렷한 PNG로 다시 굽기
+        try:
+            t0 = time.time(); r = bake(sys.argv[2], sys.argv[3], json.loads(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else {}); r['sec'] = round(time.time() - t0, 1)
+            print(json.dumps(r, ensure_ascii=False)); sys.exit(0)
+        except Exception as e:
+            import traceback
+            print(json.dumps({'baked': False, 'error': str(e)[:200], 'trace': traceback.format_exc()[-500:]}, ensure_ascii=False)); sys.exit(1)
+    if len(sys.argv) > 2 and sys.argv[1] == '--harmonize':      # vectorize.py --harmonize <svg 폴더> : 세트 색 맞추기
+        try:
+            d = sys.argv[2]; r = harmonize([os.path.join(d, f) for f in sorted(os.listdir(d)) if f.lower().endswith('.svg')])
+            print(json.dumps(r, ensure_ascii=False)); sys.exit(0)
+        except Exception as e:
+            print(json.dumps({'error': str(e)[:200]}, ensure_ascii=False)); sys.exit(1)
+    try:
+        src, dst = sys.argv[1], sys.argv[2]
+        opt = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
+        svg, meta = run(src, opt)
+        if svg is None:
+            print(json.dumps(meta)); sys.exit(2)
+        d = os.path.dirname(dst)
+        if d and not os.path.isdir(d): os.makedirs(d, exist_ok=True)
+        tmp = dst + '.part'
+        with open(tmp, 'w', encoding='utf-8') as f: f.write(svg)
+        if os.path.exists(dst): os.remove(dst)
+        os.replace(tmp, dst)
+        meta['svgFile'] = dst
+        print(json.dumps(meta, ensure_ascii=False))
+    except Exception as e:
+        import traceback
+        print(json.dumps({'error': str(e)[:200], 'trace': traceback.format_exc()[-600:]}, ensure_ascii=False)); sys.exit(1)

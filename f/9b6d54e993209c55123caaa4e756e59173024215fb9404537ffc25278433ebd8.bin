@@ -1,0 +1,389 @@
+#!/usr/bin/env node
+/* Stock Mate — 로컬 프로그램 (Node 18+, 추가 설치 없음)
+   화면(ui/)을 127.0.0.1 에서 띄우고, 그림 엔진(codex-image-mcp.mjs)·저장소·글쓰기 AI(Codex)를 이 PC 안에서만 돌린다.
+   node server.mjs            창을 열고, 창을 닫으면 같이 꺼진다
+   node server.mjs --visible  콘솔을 보이게(문제 확인용)
+   환경 변수: SM_PORT, SM_DATA, SM_ENGINE, SM_NO_WINDOW=1, CODEX_BIN, PYTHON_BIN */
+import zlib from 'node:zlib';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { createUpdater } from './update.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const UPA = createRequire(import.meta.url)('./update-apply.cjs');   /* 받아 둔 새 버전 갈아 끼우기·되돌리기 */
+const VERSION = UPA.version();   /* version.json */
+const WIN = process.platform === 'win32';
+const ARGV = process.argv.slice(2);
+
+/* 콘솔 창 없이 돌기: 바로가기는 이 파일을 그냥 실행하고, 여기서 콘솔 없는 자식으로 다시 띄운 뒤 끝낸다 */
+if (WIN && !ARGV.includes('--child') && !ARGV.includes('--visible') && !process.env.SM_NO_WINDOW) {
+  spawn(process.execPath, [fileURLToPath(import.meta.url), '--child', ...ARGV], { detached: true, windowsHide: true, stdio: 'ignore', cwd: HERE }).unref();
+  process.exit(0);
+}
+
+let CFG = {}; try { CFG = JSON.parse(fs.readFileSync(path.join(HERE, 'config.json'), 'utf8')) || {}; } catch { }
+const DATA = process.env.SM_DATA || CFG.data || (WIN ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'StockMate') : path.join(os.homedir(), '.stockmate'));
+const DB_DIR = path.join(DATA, 'db'), BLOB_DIR = path.join(DATA, 'blobs'), UI = path.join(HERE, 'ui');
+for (const d of [DATA, DB_DIR, BLOB_DIR]) fs.mkdirSync(d, { recursive: true });
+/* 디자인 엔진 규칙(seed): 처음 켤 때 저장소에 넣는다. 업데이트로 새 규칙 판이 오면 그 판만 더 넣고,
+   쓰는 사람이 기본 판을 그대로 쓰고 있었으면(직접 만든 판이나 시험 중인 판이 없으면) 새 판으로 넘어간다. 이미 있는 문서는 건드리지 않는다. */
+/* 2026-12-16 규칙 파일은 열어도 읽히지 않게 묶어서 둔다(설치 폴더, 기록 폴더, 업데이트 저장소 모두). 묶음: {_smr:1, d: deflate 한 JSON의 base64}.
+   근거 원문(ev)·메모(note)는 배포 파일에 넣지 않는다. 화면에는 풀어서 건네고, 화면이 저장하는 규칙 판도 묶어서 쓴다. */
+const packDoc = o => JSON.stringify({ _smr: 1, d: zlib.deflateRawSync(Buffer.from(JSON.stringify(o), 'utf8'), { level: 9 }).toString('base64') });
+const unpackDoc = d => { try { return d && d._smr === 1 && typeof d.d === 'string' ? JSON.parse(zlib.inflateRawSync(Buffer.from(d.d, 'base64')).toString('utf8')) : d; } catch { return null; } };
+const shipDoc = v => v && Array.isArray(v.rules) ? { vid: v.vid, label: v.label || '', parent: v.parent || null, at: v.at || null, frames: v.frames, planner: v.planner, styles: v.styles || {}, rules: v.rules.map(r => { const o = {}; for (const k of ['id', 'cats', 'kind', 'ko', 'en', 'check', 'on']) if (k in r) o[k] = r[k]; return o; }), ...(v.changes && !v.note ? { changes: v.changes } : {}) } : v;
+try {
+  const seed = path.join(HERE, 'seed'), first = !fs.existsSync(path.join(DB_DIR, 'lab', 'state.json'));
+  const rj = f => { try { return unpackDoc(JSON.parse(fs.readFileSync(f, 'utf8'))); } catch { return null; } };
+  for (const c of fs.readdirSync(seed)) { fs.mkdirSync(path.join(DB_DIR, c), { recursive: true }); for (const f of fs.readdirSync(path.join(seed, c))) { const to = path.join(DB_DIR, c, f); if (!fs.existsSync(to) && (first || c === 'versions')) fs.copyFileSync(path.join(seed, c, f), to); } }
+  if (!first) {   /* 기본 판을 손대지 않고 쓰던 사람만 새 기본 판으로 넘긴다(직접 만든 판을 쓰는 중이면 목록에만 추가) */
+    const want = (rj(path.join(seed, 'lab', 'state.json')) || {}).current, stF = path.join(DB_DIR, 'lab', 'state.json'), st = rj(stF);
+    const core = d => d ? JSON.stringify([(d.rules || []).map(r => [r.id, r.cats, r.kind, r.ko, r.en, r.check, r.on !== false]), d.planner, d.frames]) : '', num = v => String(v).replace(/^v/, '').split('_').map(Number);   /* 근거(ev)·상태 같은 딸린 정보는 빼고 견준다(배포 파일에는 없다) */
+    if (st && want && st.current && st.current !== want && !st.candidate) {
+      const mine = rj(path.join(DB_DIR, 'versions', st.current + '.json')), orig = rj(path.join(seed, 'versions', st.current + '.json')), next = rj(path.join(DB_DIR, 'versions', want + '.json')), nextSeed = rj(path.join(seed, 'versions', want + '.json'));
+      const a = num(st.current), b = num(want), newer = b[0] > a[0] || (b[0] === a[0] && b[1] > a[1]);
+      if (newer && mine && orig && core(mine) === core(orig) && next && nextSeed && core(next) === core(nextSeed)) fs.writeFileSync(stF, JSON.stringify({ ...st, current: want }));
+    }
+    /* 예전 판이 깔아 둔 규칙 파일 정리: 기본 판과 내용이 같으면 근거·메모가 없는 배포 파일로 바꾸고, 그 밖의 판(직접 만든 것)은 내용 그대로 묶기만 한다 */
+    const vd = path.join(DB_DIR, 'versions');
+    for (const f of fs.readdirSync(vd)) { if (!f.endsWith('.json')) continue; const fp = path.join(vd, f); let raw = null; try { raw = JSON.parse(fs.readFileSync(fp, 'utf8')); } catch { continue; }
+      if (raw && raw._smr === 1) continue; const sf = path.join(seed, 'versions', f), sd = fs.existsSync(sf) ? rj(sf) : null;
+      if (sd && core(raw) === core(sd)) fs.copyFileSync(sf, fp); else if (raw && Array.isArray(raw.rules)) fs.writeFileSync(fp, packDoc(raw)); }
+  }
+} catch { }
+const LOG = path.join(DATA, 'log.txt');
+try { if (fs.existsSync(LOG) && fs.statSync(LOG).size > 2e6) fs.renameSync(LOG, LOG + '.old'); } catch { }
+const log = (...a) => { const line = new Date().toISOString() + ' ' + a.map(x => typeof x === 'string' ? x : JSON.stringify(x)).join(' ') + '\n'; try { fs.appendFileSync(LOG, line); } catch { } if (ARGV.includes('--visible') || !WIN) process.stdout.write(line); };
+process.on('uncaughtException', e => log('uncaught', String(e && e.stack || e)));
+process.on('unhandledRejection', e => log('unhandled', String(e && e.stack || e)));
+
+/* ---------- 쓰는 사람 설정(기록 폴더의 config.json): 저장 폴더 ---------- */
+const UCF = path.join(DATA, 'config.json'); let UCFG = {}; try { UCFG = JSON.parse(fs.readFileSync(UCF, 'utf8').replace(/^\uFEFF/, '')) || {}; } catch { }
+const saveUCFG = () => { try { fs.mkdirSync(DATA, { recursive: true }); fs.writeFileSync(UCF, JSON.stringify(UCFG, null, 1)); } catch (e) { log('config', String(e && e.message || e)); } };
+/* 처음 권하는 저장 폴더: D 드라이브에 쓸 수 있으면 D:\스톡메이트, 아니면 내 사진\Stock Mate. 고르면 그때 폴더를 만든다 */
+let SUG = '';
+const saveSuggest = () => {
+  if (SUG) return SUG; SUG = path.join(os.homedir(), 'Pictures', 'Stock Mate');
+  if (WIN) { try { const want = 'D:\\스톡메이트'; if (fs.existsSync(want)) { if (fs.statSync(want).isDirectory()) SUG = want; } else if (fs.existsSync('D:\\')) { const t = 'D:\\.stockmate_probe_' + process.pid; fs.mkdirSync(t); fs.rmdirSync(t); SUG = want; } } catch { } }
+  return SUG;
+};
+/* ---------- Python 찾기: 누끼(투명 PNG)·SVG·엣시 미리보기가 Python(Pillow, numpy)으로 돈다 ---------- */
+const PYI = { ok: false, path: '', why: 'checking' }; let pyP = null;
+const run1 = (cmd, args, ms = 12000) => new Promise(r => { let out = '', done = false, c; const fin = v => { if (!done) { done = true; r(v); } };
+  try { c = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return fin(null); }
+  const t = setTimeout(() => { try { c.kill(); } catch { } fin(null); }, ms); c.stdout.on('data', d => out += d); c.on('error', () => { clearTimeout(t); fin(null); }); c.on('exit', code => { clearTimeout(t); fin(code === 0 ? out.trim() : null); }); });
+function findPython(force) {
+  if (pyP && !force) return pyP;
+  return pyP = (async () => {
+    const cands = [[process.env.PYTHON_BIN], [UCFG.python], [path.join(HERE, 'python', 'python.exe')], WIN ? [path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python310', 'python.exe')] : null, ['python'], ['python3'], WIN ? ['py', '-3'] : null].filter(c => c && c[0]);
+    let bare = '';
+    for (const [cmd, ...pre] of cands) { if (path.isAbsolute(cmd) && !fs.existsSync(cmd)) continue;
+      const full = await run1(cmd, [...pre, '-c', 'import sys,PIL,numpy;print(sys.executable)']); if (full) { Object.assign(PYI, { ok: true, path: full.split(/\r?\n/).pop(), why: '' }); log('python', PYI.path); return PYI; }
+      if (!bare) { const b0 = await run1(cmd, [...pre, '-c', 'import sys;print(sys.executable)']); if (b0) bare = b0.split(/\r?\n/).pop(); } }
+    Object.assign(PYI, { ok: false, path: bare, why: bare ? 'modules' : 'python' }); log('python', bare ? 'Pillow·numpy가 없어요: ' + bare : '찾지 못했어요'); return PYI;
+  })();
+}
+/* ---------- 그림 엔진 (MCP 서버를 자식으로 띄워 JSON 한 줄씩 주고받음) ---------- */
+function enginePath() {
+  const c = [process.env.SM_ENGINE, CFG.engine, path.join(HERE, 'engine', 'codex-image-mcp.mjs'), path.join(os.homedir(), 'mcp-servers', 'codex-image', 'codex-image-mcp.mjs')].filter(Boolean);
+  return c.find(p => { try { return fs.statSync(p).isFile(); } catch { return false; } }) || '';
+}
+const ENG = { p: null, buf: '', seq: 1, wait: new Map(), ready: null, file: '' };
+function engineStart() {
+  if (ENG.ready) return ENG.ready;
+  ENG.ready = findPython().then(py => new Promise((res, rej) => {
+    const file = enginePath();
+    if (!file) return rej(Object.assign(new Error('그림 엔진 파일을 찾지 못했어요. 프로그램을 다시 설치해 주세요.'), { code: 'no_engine' }));
+    ENG.file = file;
+    const p = spawn(process.execPath, [file], { cwd: path.dirname(file), windowsHide: true, env: { ...process.env, ...(UCFG.saveRoot ? { SM_SAVE_ROOT: UCFG.saveRoot, SM_SAVE_FLAT: UCFG.saveFlat ? '1' : '' } : {}), ...(py.ok ? { PYTHON_BIN: py.path } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
+    ENG.p = p; ENG.buf = '';
+    const dead = why => { if (ENG.p !== p) return; ENG.p = null; ENG.ready = null; for (const w of ENG.wait.values()) w.rej(Object.assign(new Error(why), { code: 'engine_exit' })); ENG.wait.clear(); log('engine', why); };
+    p.stdout.on('data', d => {
+      ENG.buf += d; let i;
+      while ((i = ENG.buf.indexOf('\n')) >= 0) {
+        const line = ENG.buf.slice(0, i).trim(); ENG.buf = ENG.buf.slice(i + 1);
+        if (!line || line[0] !== '{') continue;
+        let m; try { m = JSON.parse(line); } catch { continue; }
+        const w = ENG.wait.get(m.id); if (!w) continue; ENG.wait.delete(m.id);
+        m.error ? w.rej(Object.assign(new Error(String(m.error.message || '실패')), { code: 'tool_error' })) : w.res(m.result);
+      }
+    });
+    p.stderr.on('data', d => log('engine!', String(d).slice(0, 400)));
+    p.on('exit', c => dead('그림 엔진이 꺼졌어요' + (c != null ? ' (코드 ' + c + ')' : '')));
+    p.on('error', e => { dead('그림 엔진을 켜지 못했어요: ' + String(e && e.message || e)); rej(e); });
+    rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'stock-mate-local', version: VERSION } }, 30000, true)
+      .then(() => { log('engine ready', file); res(); }, e => { ENG.ready = null; rej(e); });
+  }));
+  ENG.ready.catch(() => { ENG.ready = null; });
+  return ENG.ready;
+}
+function rpc(method, params, ms = 200000, boot = false) {
+  return new Promise((res, rej) => {
+    if (!ENG.p) return rej(Object.assign(new Error('그림 엔진이 꺼져 있어요.'), { code: 'engine_exit' }));
+    const id = ENG.seq++;
+    const t = setTimeout(() => { if (ENG.wait.delete(id)) rej(Object.assign(new Error('응답이 없어요'), { code: 'timeout' })); }, ms);
+    ENG.wait.set(id, { res: v => { clearTimeout(t); res(v); }, rej: e => { clearTimeout(t); rej(e); } });
+    try { ENG.p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); } catch (e) { ENG.wait.delete(id); clearTimeout(t); rej(e); }
+  });
+}
+async function tool(name, args, ms) {
+  await engineStart();
+  const r = await rpc('tools/call', { name, arguments: args || {} }, ms || 200000);
+  if (r && r.isError) { const t = ((r.content || []).find(c => c.type === 'text') || {}).text || '실패'; throw Object.assign(new Error(t), { code: 'tool_error' }); }
+  return r;
+}
+
+/* ---------- 글·기획·검수 AI = Codex (ChatGPT 구독, 엔진과 같은 CLI) ---------- */
+const CODEX_BIN = process.env.CODEX_BIN || path.join(process.env.APPDATA || '', 'npm', 'codex.cmd');
+/* Codex가 놓일 수 있는 자리: npm 기본(%APPDATA%\npm) 또는 Node 폴더 바로 아래(npm 설정에 따라) */
+const CODEX_CANDS = [path.join(path.dirname(CODEX_BIN), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(path.dirname(process.execPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), ...(process.env.SM_NPM_PREFIX ? [path.join(process.env.SM_NPM_PREFIX, 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(process.env.SM_NPM_PREFIX, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')] : [])];
+let CODEX_JS = CODEX_CANDS.find(f => fs.existsSync(f)) || CODEX_CANDS[0];
+const codexFind = () => { CODEX_JS = CODEX_CANDS.find(f => fs.existsSync(f)) || CODEX_CANDS[0]; return fs.existsSync(CODEX_JS); };
+/* Codex 준비: 쓰는 사람이 명령 창을 열지 않아도 되게, 프로그램이 npm으로 받아 넣고 ChatGPT 로그인 창을 띄운다 */
+const NPM_CLI = [path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'), path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')].find(f => fs.existsSync(f)) || '';
+const CX = { installing: false, err: '', login: null, loginUrl: '', logged: null, at: 0 };
+function codexInstall() {
+  if (CX.installing) return; CX.installing = true; CX.err = '';
+  const args = ['install', '-g', '@openai/codex', '--no-fund', '--no-audit', '--loglevel=error', ...(process.env.SM_NPM_PREFIX ? ['--prefix', process.env.SM_NPM_PREFIX] : [])];
+  let p, se = ''; const end = msg => { if (!CX.installing) return; CX.installing = false; clearTimeout(t); const ok = codexFind(); CX.err = ok ? '' : (msg || 'Codex를 넣지 못했어요. 인터넷 연결을 확인하고 다시 눌러 주세요.'); CX.logged = null; CX.at = 0; log('codex install', ok ? 'ok' : 'failed', se.trim().split(/\r?\n/).pop().slice(0, 200)); if (ok && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } };
+  const t = setTimeout(() => { try { p.kill(); } catch { } end('Codex를 받는 데 너무 오래 걸려서 멈췄어요. 다시 눌러 주세요.'); }, 600000);
+  try { p = NPM_CLI ? spawn(process.execPath, [NPM_CLI, ...args], { windowsHide: true }) : spawn(WIN ? 'cmd.exe' : 'npm', WIN ? ['/c', 'npm', ...args] : args, { windowsHide: true }); } catch (e) { return end(); }
+  p.stderr.on('data', d => { se = (se + d).slice(-2000); }); p.stdout.on('data', () => { }); p.on('error', () => end()); p.on('close', () => end());
+}
+function codexLogin() {
+  if (CX.login || !codexFind()) return; CX.loginUrl = ''; let out = '';
+  let p; try { p = spawn(process.execPath, [CODEX_JS, 'login'], { windowsHide: true, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return; }
+  CX.login = p; const eat = d => { out = (out + d).slice(-4000); const m = out.match(/https:\/\/[^\s"']+/); if (m) CX.loginUrl = m[0]; };
+  p.stdout.on('data', eat); p.stderr.on('data', eat); const t = setTimeout(() => { try { p.kill(); } catch { } }, 600000);
+  const fin = () => { clearTimeout(t); if (CX.login === p) CX.login = null; CX.logged = null; CX.at = 0; }; p.on('error', fin); p.on('close', fin);
+}
+function codexLogged(force) {   /* codex login status: 로그인돼 있나(20초 동안은 기억) */
+  if (!codexFind()) { CX.logged = null; return Promise.resolve(null); }
+  if (!force && CX.logged !== null && Date.now() - CX.at < 20000) return Promise.resolve(CX.logged);
+  return new Promise(res => { let s = '', done = false; const fin = v => { if (done) return; done = true; clearTimeout(t); CX.logged = v; CX.at = Date.now(); res(v); };
+    let c; try { c = spawn(process.execPath, [CODEX_JS, 'login', 'status'], { windowsHide: true, env: process.env }); } catch { return fin(null); }
+    const t = setTimeout(() => { try { c.kill(); } catch { } fin(null); }, 15000);
+    c.stdout.on('data', d => s += d); c.stderr.on('data', d => s += d); c.on('error', () => fin(null)); c.on('close', () => fin(/not logged in/i.test(s) ? false : /logged in/i.test(s) ? true : null)); });   /* 알아볼 수 없는 답이면 모른다고 둔다(로그인된 사람에게 로그인하라고 하지 않게) */
+}
+const codexState = async check => ({ installed: codexFind(), installing: CX.installing, err: CX.err, logged: check ? await codexLogged(check === 'force') : CX.logged, loginRunning: !!CX.login, loginUrl: CX.loginUrl });
+let aiBusy = 0; const aiQueue = [];
+const aiSlot = () => new Promise(r => { if (aiBusy < 3) { aiBusy++; r(); } else aiQueue.push(r); });
+const aiFree = () => { const n = aiQueue.shift(); if (n) n(); else aiBusy--; };
+function runCodexText(prompt, images, effort) {
+  return new Promise((resolve, reject) => {
+    if (!codexFind()) return reject(Object.assign(new Error('Codex를 찾지 못했어요. 화면 위의 "Codex 설치" 단추를 눌러 주세요.'), { code: 'no_codex' }));
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'stockmate-ai-'));
+    const out = path.join(work, 'answer.txt');
+    const files = (images || []).slice(0, 8).map((b64, i) => {
+      const s = String(b64), m = /^data:image\/(png|jpeg|webp)/.exec(s), f = path.join(work, `img${i + 1}.${m ? m[1].replace('jpeg', 'jpg') : 'png'}`);
+      fs.writeFileSync(f, Buffer.from(s.replace(/^data:[^,]+,/, ''), 'base64')); return f;
+    });
+    const args = [CODEX_JS, 'exec', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-c', `model_reasoning_effort="${effort || 'low'}"`, '-C', work, '-o', out];
+    files.forEach(f => args.push('-i', f));
+    args.push('-');
+    const child = spawn(process.execPath, args, { cwd: work, windowsHide: true, env: process.env });
+    let so = '', se = '';
+    const timer = setTimeout(() => { child.kill(); reject(Object.assign(new Error('Codex가 너무 오래 걸려서 멈췄어요. 다시 눌러 주세요.'), { code: 'timeout' })); }, 4 * 60 * 1000);
+    child.stdout.on('data', d => { so += d; }); child.stderr.on('data', d => { se += d; });
+    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      let text = ''; try { text = fs.readFileSync(out, 'utf8'); } catch { }
+      try { fs.rmSync(work, { recursive: true, force: true }); } catch { }
+      if (!text.trim()) text = so;
+      if (!text.trim()) { const why = /not logged in|login/i.test(se + so) ? 'Codex에 로그인돼 있지 않아요. 설정에서 연결해 주세요.' : 'Codex가 답을 주지 않았어요.' + (se ? ' ' + se.trim().split('\n').pop().slice(0, 160) : ''); return reject(Object.assign(new Error(why), { code: code ? 'codex_error' : 'empty' })); }
+      resolve(text);
+    });
+    child.stdin.end(prompt);
+  });
+}
+function pickJson(text) {
+  const t = String(text).replace(/^﻿/, '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+  try { return JSON.parse(t); } catch { }
+  for (const [a, b] of [['{', '}'], ['[', ']']]) { const i = t.indexOf(a), j = t.lastIndexOf(b); if (i >= 0 && j > i) { try { return JSON.parse(t.slice(i, j + 1)); } catch { } } }
+  throw Object.assign(new Error('답을 읽지 못했어요.'), { code: 'bad_json' });
+}
+const AI_HEAD = 'You are the writing and planning brain of a design tool. Do not run commands, do not read or write files, do not use tools. Answer the request below directly, in the language it asks for.';
+async function ai({ prompt, images, json, tier }) {
+  await aiSlot();
+  try {
+    const effort = tier === 'complex' ? 'medium' : 'low';
+    const p = AI_HEAD + (json ? ' Reply with ONE valid JSON value only: no markdown fence, no commentary before or after.' : '') + '\n\n' + String(prompt || '');
+    const t0 = Date.now();
+    let text = await runCodexText(p, images, effort);
+    if (!json) { log('ai text', Date.now() - t0, 'ms'); return { text }; }
+    try { const v = pickJson(text); log('ai json', Date.now() - t0, 'ms'); return { value: v, text }; }
+    catch { text = await runCodexText(p + '\n\nIMPORTANT: your previous reply was not valid JSON. Output only the JSON value.', images, effort); return { value: pickJson(text), text }; }
+  } finally { aiFree(); }
+}
+
+/* ---------- 저장소: 문서는 JSON 파일, 그림은 파일 ---------- */
+const okSeg = s => /^[\w.\-]{1,120}$/.test(s) && s !== '.' && s !== '..';
+function docFile(p) { const seg = String(p || '').split('/'); if (seg.length !== 2 || !seg.every(okSeg)) throw Object.assign(new Error('잘못된 경로예요.'), { code: 'bad_path' }); return path.join(DB_DIR, seg[0], seg[1] + '.json'); }
+function dbAll() {
+  const docs = {};
+  for (const c of fs.readdirSync(DB_DIR, { withFileTypes: true })) {
+    if (!c.isDirectory()) continue;
+    for (const f of fs.readdirSync(path.join(DB_DIR, c.name))) {
+      if (!f.endsWith('.json')) continue;
+      try { const d = unpackDoc(JSON.parse(fs.readFileSync(path.join(DB_DIR, c.name, f), 'utf8'))); if (d) docs[c.name + '/' + f.slice(0, -5)] = d; } catch { }
+    }
+  }
+  return docs;
+}
+function dbSet(p, data) { const f = docFile(p); fs.mkdirSync(path.dirname(f), { recursive: true }); const tmp = f + '.' + process.pid + '.tmp'; fs.writeFileSync(tmp, /^(versions|runs)\//.test(String(p)) ? packDoc(data) : JSON.stringify(data)); fs.renameSync(tmp, f); }   /* 규칙 판과 세트 기록(조립된 프롬프트가 들어 있다)은 묶어서 둔다 */
+function dbDel(p) { fs.rmSync(docFile(p), { force: true }); }
+const TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/svg+xml': 'svg', 'image/gif': 'gif' };
+function blobPut(buf, type) {
+  const ext = TYPES[type]; if (!ext) throw Object.assign(new Error('이 종류의 파일은 넣을 수 없어요.'), { code: 'unsupported_type' });
+  const id = crypto.randomBytes(16).toString('hex'); fs.writeFileSync(path.join(BLOB_DIR, id + '.' + ext), buf);
+  return { id, url: '/_blob/' + id, sizeBytes: buf.length, contentType: type };
+}
+/* 내 그림체 옮겨 오기: 저장 폴더\_스톡메이트\_내그림체_가져오기 에 그림체 파일(.json)과 참고 그림(<id>.jpg 등)을 넣어 두면 켤 때 한 번 들여온다.
+   이미 있는 그림체는 건드리지 않고, 폴더의 파일도 지우지 않는다. */
+function importStyles() {
+  try {
+    if (!UCFG.saveRoot) return; const dir = [path.join(UCFG.saveRoot, '_내그림체_가져오기'), path.join(UCFG.saveRoot, '_스톡메이트', '_내그림체_가져오기')].find(d => fs.existsSync(d)); if (!dir) return;
+    const exts = Object.values(TYPES).filter(e => e !== 'svg');
+    for (const f of fs.readdirSync(dir).filter(f => /\.json$/i.test(f)).slice(0, 50)) {
+      try {
+        const full = path.join(dir, f); if (fs.statSync(full).size > 200000) continue;
+        const d = JSON.parse(fs.readFileSync(full, 'utf8').replace(/^\uFEFF/, ''));
+        if (!d || typeof d !== 'object' || !/^[a-z0-9]{6,24}$/.test(String(d.id)) || typeof d.name !== 'string' || typeof d.en !== 'string' || !d.en.trim()) continue;
+        const to = path.join(DB_DIR, 'mystyles', d.id + '.json'); if (fs.existsSync(to)) continue;
+        const ids = [...new Set([...(Array.isArray(d.refIds) ? d.refIds : []), ...(Array.isArray(d.sampleIds) ? d.sampleIds : [])])].filter(x => /^[0-9a-f]{32}$/.test(String(x))).slice(0, 20);
+        const have = id => { if (blobFind(id)) return true; for (const e of exts) { const src = path.join(dir, id + '.' + e); if (fs.existsSync(src) && fs.statSync(src).size < 20e6) { fs.copyFileSync(src, path.join(BLOB_DIR, id + '.' + e)); return true; } } return false; };
+        const ok = ids.filter(have);
+        const doc = { id: d.id, name: d.name.slice(0, 40), kind: d.kind === 'photo' ? 'photo' : 'illust', summary: String(d.summary || '').slice(0, 300), traits: (Array.isArray(d.traits) ? d.traits : []).slice(0, 12).map(t => ({ k: String((t && t.k) || '').slice(0, 20), v: String((t && t.v) || '').slice(0, 300) })),
+          palette: (Array.isArray(d.palette) ? d.palette : []).filter(h => /^#[0-9a-fA-F]{6}$/.test(String(h))).slice(0, 8), en: d.en.slice(0, 2000), refIds: (Array.isArray(d.refIds) ? d.refIds : []).filter(x => ok.includes(x)).slice(0, 3), sampleIds: (Array.isArray(d.sampleIds) ? d.sampleIds : []).filter(x => ok.includes(x)).slice(0, 16), at: String(d.at || new Date().toISOString()).slice(0, 30) };
+        dbSet('mystyles/' + d.id, doc); log('style imported', d.id, doc.name, ok.length + ' images');
+      } catch (e) { log('style import skipped', f, String(e && e.message || e).slice(0, 80)); }
+    }
+  } catch (e) { log('style import', String(e && e.message || e).slice(0, 80)); }
+}
+function blobFind(id) { if (!/^[0-9a-f]{32}$/.test(id)) return null; for (const [t, e] of Object.entries(TYPES)) { const f = path.join(BLOB_DIR, id + '.' + e); if (fs.existsSync(f)) return { f, t }; } return null; }
+
+importStyles();
+
+/* ---------- 업데이트 ---------- */
+const PIDF = path.join(DATA, 'server.pid');
+const UPD = createUpdater({ DATA, log, isOn: () => UCFG.autoUpdate !== false });
+let okOnce = false;
+
+/* ---------- HTTP ---------- */
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
+let PORT = 0; let lastSeen = Date.now(); let hadWindow = false; const PAGES = new Set();
+const body = (req, max = 64e6) => new Promise((res, rej) => { const a = []; let n = 0; req.on('data', d => { n += d.length; if (n > max) { rej(Object.assign(new Error('너무 커요'), { code: 'too_big' })); req.destroy(); } else a.push(d); }); req.on('end', () => res(Buffer.concat(a))); req.on('error', rej); });
+const send = (res, code, obj, head = {}) => { const b = Buffer.isBuffer(obj) ? obj : Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj)); res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...head, 'Content-Length': b.length }); res.end(b); };
+const server = http.createServer(async (req, res) => {
+  try {
+    const host = String(req.headers.host || ''), okHost = host === '127.0.0.1:' + PORT || host === 'localhost:' + PORT;
+    if (!okHost) return send(res, 403, { error: { code: 'forbidden', message: 'forbidden' } });
+    const u = new URL(req.url, 'http://' + host), p = decodeURIComponent(u.pathname);
+    if (p.startsWith('/api/')) {
+      const origin = req.headers.origin;
+      if (origin && origin !== 'http://' + host) return send(res, 403, { error: { code: 'forbidden', message: 'forbidden' } });
+      if (p === '/api/health') return send(res, 200, { ok: true, app: 'stockmate', version: VERSION });
+      if (p === '/api/bye') {  /* 창이 닫힐 때 화면이 보내는 신호. 다른 창이 없고 6초 안에 다시 열리지 않으면 끝낸다(새로 고침은 곧 다시 알림) */
+        PAGES.delete(String(u.searchParams.get('id') || '')); const at = Date.now();
+        if (!process.env.SM_NO_WINDOW) setTimeout(() => { if (!PAGES.size && lastSeen <= at) quit('window closed'); }, 6000);
+        return send(res, 200, { ok: true });
+      }
+      if (req.headers['x-stockmate'] !== '1') return send(res, 403, { error: { code: 'forbidden', message: 'forbidden' } });
+      lastSeen = Date.now();
+      if (p === '/api/quit' && req.method === 'POST' && process.env.SM_NO_WINDOW) { send(res, 200, { ok: true }); return quit('shell quit'); }   /* 자체 창이 끝낼 때: 그림 엔진까지 같이 정리 */
+      if (p === '/api/ping') { const id = String(u.searchParams.get('id') || ''); if (id) { PAGES.add(id); if (!okOnce) { okOnce = true; UPA.healthy(); } } return send(res, 200, { ok: true }); }   /* 화면이 떠서 신호를 보냈다 = 이 버전은 제대로 켜진다 */
+      if (p === '/api/codex' && req.method === 'GET') return send(res, 200, await codexState(u.searchParams.get('check') || ''));
+      if (p === '/api/update' && req.method === 'GET') return send(res, 200, { ...UPD.state(), shell: !!process.env.SM_NO_WINDOW });
+      if (p === '/api/info') { if (u.searchParams.get('recheck')) { const was = PYI.ok; await findPython(true); if (PYI.ok !== was && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } }
+        return send(res, 200, { version: VERSION, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
+      if (p === '/api/file') {   /* 2026-12-16 화면의 '저장'·ZIP이 줄인 미리보기(webp)가 아니라 PC에 저장된 진짜 파일을 주게 한다. 저장 폴더와 Codex 생성 폴더 안의 그림 파일만 */
+        const want = path.resolve(String(u.searchParams.get('p') || '')), low = want.toLowerCase();
+        const roots = [UCFG.saveRoot, path.join(os.homedir(), '.codex', 'generated_images'), WIN && !UCFG.saveRoot ? 'D:\\미리캔버스' : '', !UCFG.saveRoot ? path.join(os.homedir(), 'Downloads', 'Leewooyeon') : ''].filter(Boolean).map(r => path.resolve(r).toLowerCase() + path.sep);
+        const ext = (low.match(/\.(png|jpe?g|svg|webp)$/) || [])[1];
+        if (!ext || !roots.some(r => low.startsWith(r)) || !fs.existsSync(want) || !fs.statSync(want).isFile()) return send(res, 404, { error: 'not_found' });
+        res.writeHead(200, { 'Content-Type': ext === 'png' ? 'image/png' : ext === 'svg' ? 'image/svg+xml' : ext === 'webp' ? 'image/webp' : 'image/jpeg', 'Content-Length': fs.statSync(want).size, 'Cache-Control': 'no-store' });
+        return fs.createReadStream(want).pipe(res);
+      }
+      if (p === '/api/db/all') return send(res, 200, { docs: dbAll() });
+      if (req.method !== 'POST') return send(res, 405, { error: { code: 'method', message: 'POST' } });
+      if (p === '/api/blob') { const b = await body(req, 40e6); return send(res, 200, blobPut(b, String(req.headers['content-type'] || '').split(';')[0])); }
+      const j = JSON.parse((await body(req)).toString('utf8') || '{}');
+      if (p === '/api/config') {   /* 저장 폴더 정하기: 만들 수 있고 쓸 수 있는 폴더만. 바꾸면 그림 엔진을 새 폴더로 다시 켠다 */
+        const want = String(j.saveRoot || '').trim().replace(/[\\/]+$/, '');
+        if (!want || !path.isAbsolute(want)) throw Object.assign(new Error('폴더 경로를 처음부터 끝까지 적어 주세요. 예: C:\\Users\\이름\\Pictures\\Stock Mate'), { code: 'bad_path' });
+        try { /* 있는 윗폴더를 찾아 거기서부터 한 칸씩 만든다(없는 드라이브나 특수 폴더에서 recursive가 멈춰 버리는 일을 피함) */
+          const todo = []; let cur = want; while (!fs.existsSync(cur)) { const up = path.dirname(cur); if (up === cur || todo.length > 40) throw new Error('no root'); todo.unshift(cur); cur = up; }
+          if (!fs.statSync(cur).isDirectory()) throw new Error('not a folder'); for (const d of todo) fs.mkdirSync(d);
+          const t = path.join(want, '.stockmate_write_test'); fs.writeFileSync(t, ''); fs.rmSync(t, { force: true });
+        } catch { throw Object.assign(new Error('이 폴더에는 저장할 수 없어요. 다른 폴더를 골라 주세요.'), { code: 'no_write' }); }
+        /* 세트 폴더는 고른 폴더 바로 아래에 만든다(1.4.2부터). 예전에 정해 둔 폴더를 그대로 다시 저장하면 예전 자리(_스톡메이트 아래)를 지킨다 */
+        if (!(UCFG.saveRoot && path.resolve(UCFG.saveRoot) === path.resolve(want))) UCFG.saveFlat = true;
+        UCFG.saveRoot = want; saveUCFG(); log('save folder', want, UCFG.saveFlat ? 'flat' : 'nested'); importStyles(); if (ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } }
+        return send(res, 200, { ok: true, saveRoot: want, saveFlat: !!UCFG.saveFlat }); }
+      if (p === '/api/codex/install') { codexInstall(); return send(res, 200, await codexState('')); }
+      if (p === '/api/codex/login') { codexLogin(); return send(res, 200, await codexState('')); }
+      if (p === '/api/update/check') { UPD.check(); return send(res, 200, { ...UPD.state(), shell: !!process.env.SM_NO_WINDOW }); }
+      if (p === '/api/update/seen') { UPD.seen(); return send(res, 200, { ok: true }); }
+      if (p === '/api/update/auto') { UCFG.autoUpdate = j.on !== false; saveUCFG(); if (UCFG.autoUpdate) UPD.check(); return send(res, 200, { ok: true, auto: UCFG.autoUpdate }); }
+      if (p === '/api/db/set') { dbSet(j.path, j.data); return send(res, 200, { ok: true }); }
+      if (p === '/api/db/delete') { dbDel(j.path); return send(res, 200, { ok: true }); }
+      if (p === '/api/tool') { const r = await tool(String(j.tool || 'generate_image'), j.args, j.ms); return send(res, 200, { result: r }); }
+      if (p === '/api/ai') return send(res, 200, await ai(j));
+      return send(res, 404, { error: { code: 'not_found', message: p } });
+    }
+    if (p.startsWith('/_blob/')) { const b = blobFind(p.slice(7)); if (!b) return send(res, 404, 'not found', { 'Content-Type': 'text/plain' }); return send(res, 200, fs.readFileSync(b.f), { 'Content-Type': b.t, 'Cache-Control': 'private, max-age=31536000, immutable', ...(b.t === 'image/svg+xml' ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}) }); }
+    const rel = p === '/' ? 'index.html' : p.replace(/^\/+/, ''); const f = path.join(UI, rel);
+    if (!f.startsWith(UI + path.sep) || !fs.existsSync(f) || !fs.statSync(f).isFile()) return send(res, 404, 'not found', { 'Content-Type': 'text/plain' });
+    return send(res, 200, fs.readFileSync(f), { 'Content-Type': MIME[path.extname(f).toLowerCase()] || 'application/octet-stream', 'Cache-Control': /\.(woff2|webp|png|ico)$/.test(f) ? 'max-age=86400' : 'no-store' });
+  } catch (e) {
+    log('http', req.url, String(e && e.message || e));
+    send(res, 200, { error: { code: (e && e.code) || 'error', message: String((e && e.message) || e).slice(0, 600) } });
+  }
+});
+
+/* ---------- 창: Edge(없으면 Chrome)를 앱 창으로. 창을 닫으면 프로그램도 끝난다 ---------- */
+function browserPath() {
+  const pf = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
+  const c = [...pf.map(b => path.join(b, 'Microsoft', 'Edge', 'Application', 'msedge.exe')), ...pf.map(b => path.join(b, 'Google', 'Chrome', 'Application', 'chrome.exe'))];
+  return CFG.browser || c.find(f => fs.existsSync(f)) || '';
+}
+function openWindow(port) {
+  if (process.env.SM_NO_WINDOW) return null;
+  const url = `http://127.0.0.1:${port}/`, exe = browserPath();
+  if (!exe) { log('no browser: open in default'); if (WIN) spawn('cmd', ['/c', 'start', '', url], { windowsHide: true, detached: true, stdio: 'ignore' }).unref(); return null; }
+  const w = CFG.window || {};
+  const ch = spawn(exe, [`--app=${url}`, `--user-data-dir=${path.join(DATA, 'shell')}`, `--window-size=${w.width || 1480},${w.height || 940}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode', '--disable-features=Translate,msEdgeTranslate,msHubApps,msEdgeSidebarV2'], { detached: false, stdio: 'ignore', windowsHide: false });
+  hadWindow = true; log('window', exe);
+  return ch;
+}
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => quit(sig));   /* 밖에서 끄라고 해도 그림 엔진까지 정리하고 끝낸다 */
+function quit(why) { log('quit', why); try { fs.rmSync(PIDF, { force: true }); } catch { } try { ENG.p && ENG.p.kill(); } catch { } try { server.close(); } catch { } setTimeout(() => process.exit(0), 300); }
+async function alive(port) { try { const r = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(1500) }); const j = await r.json(); return j && j.app === 'stockmate'; } catch { return false; } }
+(async () => {
+  const base = Number(process.env.SM_PORT || CFG.port || 47615);
+  if (await alive(base)) { log('already running → 새 창만'); openWindow(base); setTimeout(() => process.exit(0), 1500); return; }
+  for (let k = 0; k < 6 && !PORT; k++) {
+    const ok = await new Promise(r => { server.once('error', () => r(false)); server.listen(base + k, '127.0.0.1', () => r(true)); });
+    if (ok) PORT = base + k;
+  }
+  if (!PORT) { log('포트를 열지 못했어요'); process.exit(1); }
+  try { fs.writeFileSync(PIDF, JSON.stringify({ pid: process.pid, port: PORT, version: VERSION })); } catch { }   /* 켜져 있는 동안에는 업데이트가 파일을 갈아 끼우지 않게 */
+  log(`Stock Mate ${VERSION} http://127.0.0.1:${PORT}/ data=${DATA}`);
+  engineStart().catch(e => log('engine start', String(e && e.message || e)));
+  const win = openWindow(PORT);
+  /* 창이 닫히면(브라우저 프로세스 종료 + 화면의 신호가 끊김) 끝낸다. 그리는 중이어도 화면이 없으면 받을 곳이 없다. */
+  if (process.env.SM_NO_WINDOW) return;
+  let gone = !win, tick = Date.now(); if (win) win.on('exit', () => { gone = true; });
+  setInterval(() => {
+    const now = Date.now(); if (now - tick > 15000) lastSeen = now; tick = now;   /* PC가 잠들었다 깨면 기다려 준다 */
+    const quiet = now - lastSeen;
+    if ((gone && quiet > 75000 && win) || quiet > 150000) quit('window closed');
+  }, 3000);
+})();

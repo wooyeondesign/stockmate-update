@@ -1,0 +1,553 @@
+// Codex 이미지 MCP 서버 (stdio, 외부 패키지 없음)
+// ChatGPT 구독으로 로그인된 Codex CLI의 이미지 생성 기능을 '디자인' 작업실이 host:codex-image 로 부릅니다.
+// - generate_image : 프롬프트(+참고 이미지)로 이미지를 만들어 base64로 돌려줌
+// 만든 이미지는 Codex가 ~/.codex/generated_images 에 저장한 것을 그대로 읽어 옵니다.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import crypto from 'node:crypto';
+import { traceFile } from './trace_svg.mjs';
+
+const CODEX_BIN = process.env.CODEX_BIN || path.join(process.env.APPDATA || '', 'npm', 'codex.cmd');
+const CODEX_CANDS = [path.join(path.dirname(CODEX_BIN), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(path.dirname(process.execPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), ...(process.env.SM_NPM_PREFIX ? [path.join(process.env.SM_NPM_PREFIX, 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(process.env.SM_NPM_PREFIX, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')] : [])];
+const CODEX_JS = CODEX_CANDS.find(f => fs.existsSync(f)) || CODEX_CANDS[0];   // npm 기본 자리(%APPDATA%\\npm) 또는 Node 폴더 바로 아래
+const GEN_DIR = path.join(os.homedir(), '.codex', 'generated_images');
+const TIMEOUT_MS = 6 * 60 * 1000;
+const SIZE_HINT = { '1:1': 'square 1:1', '4:5': 'portrait 4:5', '3:4': 'portrait 3:4', '9:16': 'tall vertical 9:16', '16:9': 'wide horizontal 16:9' };
+
+const TOOLS = [{
+  name: 'generate_image',
+  description: 'ChatGPT(Codex) 이미지 생성으로 이미지를 만들어 돌려줍니다. 1장에 30초~2분 걸려요.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      prompt: { type: 'string' },
+      ratio: { type: 'string', enum: ['1:1', '4:5', '3:4', '9:16', '16:9'] },
+      quality: { type: 'string' },
+      n: { type: 'integer', minimum: 1, maximum: 4 },
+      reference_images: { type: 'array', items: { type: 'string' }, description: 'base64 JPEG/PNG (data: 접두어 없이) 또는 이 컴퓨터의 파일 경로(예: C:\\Users\\82104\\mcp-servers\\brand\\sheet_huin.png). 캐릭터 시트를 경로로 넣으면 그림체·인물이 고정됨' },
+      save_only: { type: 'object', description: '그림을 만들지 않고 파일만 저장: {dir: "Downloads\Leewooyeon 아래 하위 폴더", name: "파일 이름", data: "base64"}' },
+      open_dir: { type: 'string', description: '그림을 만들지 않고 Downloads\Leewooyeon 아래 이 폴더를 파일 탐색기로 엽니다' },
+      job: { type: 'string', enum: ['start', 'status', 'image'], description: '오래 걸리는 그림은 작업으로: start(바로 작업 번호 돌려줌) → status(진행·완료 파일 경로) → image(미리보기). 완료 기록은 ~/.codex-image-jobs/<작업번호>.json 에도 남음' },
+      id: { type: 'string', description: 'job status/image 때 작업 번호' },
+      i: { type: 'integer' },
+      size: { type: 'integer' },
+      etsy_preview: { type: 'object', description: '그림 없이: 엣시 등록 이미지 4장 {root:"mican", dir, cover, coverKo, style:[], names:[{en,ko}], files:[], palette:["#hex"], label, bg(폴더 안 배경 그림 파일), bg_auto(컨셉 배경 그림을 Codex로, Stock Mate 폴더는 기본 켜짐), bg_prompt} — 색·프레임·배경이 세트 컨셉을 따름 (2026-12-14)' },
+      etsy_pack: { type: 'object', description: '그림 없이: 미캔 시리즈 폴더 PNG를 엣시 판매용 300dpi ZIP으로 {root:"mican", dir, name, license}' },
+      engine: { type: 'string', enum: ['codex', 'gemini'], description: '그림 엔진: codex(ChatGPT 계정, 기본) · gemini(Nano Banana 3, Google AI Studio API 키) (2026-12-11 Stock Mate)' },
+      model: { type: 'string', description: 'gemini 엔진 모델 id (기본 gemini-nano-banana-3)' },
+      engine_status: { type: 'object', description: '그림 없이: 연결 상태 확인 {gemini_model}' },
+      set_key: { type: 'object', description: '그림 없이: 이 PC에만 API 키 저장 {provider:"gemini", key} (빈 key = 연결 끊기). 키는 ~/.codex-image/keys.json 에만 남음' },
+      collect: { type: 'object', description: '그림 없이: 만든 그림 원본(코덱스 생성 폴더·미캔 폴더의 PNG)을 한 폴더로 복사 {root:"mican", dir, files:[{src, name}]} (2026-12-11 Stock Mate)' },
+      vectorize: { type: 'object', description: '그림 없이: 폴더의 PNG → 말끔한 SVG(선·면 분리, 벡터 엔진 v2) {op:"start", root:"mican", dir, names:["a.png"], out:"svg"(저장할 하위 폴더, ""=같은 폴더), opts:{detail:"simple|normal|rich", maxBytes}} → {job}. 진행은 job status. 원본 PNG는 건드리지 않음 (2026-12-15)' },
+      svg_read: { type: 'object', description: '그림 없이: 폴더의 SVG 글 내용을 돌려줌 {root, dir, name}' },
+      keep_bg: { type: 'boolean', description: '배경을 그대로 그림(흰 배경 규칙을 붙이지 않음) — 배경 이미지·장면 사진용 (2026-12-11 Stock Mate)' },
+      tag: { type: 'object', description: '작업 꼬리표 (예: {taskId, slot}) — 완료 기록에 그대로 남아 다른 프로그램이 이어 받을 수 있음' },
+    },
+    required: ['prompt'],
+  },
+  annotations: { readOnlyHint: false },
+}, {
+  /* 2026-12-11 Stock Mate v12.4: 읽기 전용 도구. 그림 상태·다 그린 그림·폴더 그림 미리보기·연결 상태만 읽고 아무것도 바꾸지 않음.
+     Claude 앱은 읽기 전용이 아닌 로컬 도구를 '화면을 누른 직후'에만 실행하므로, 결과 받기는 이 도구로 해서 누르지 않아도 알아서 받게 함 */
+  name: 'read_result',
+  description: '읽기 전용: 그림 작업 진행 상황(job status), 다 그린 그림 미리보기(job image), 폴더에 저장된 그림 미리보기(thumb), 폴더 PNG 목록(list_dir), 엔진 연결 상태(engine_status)를 돌려줍니다. 그림을 새로 그리거나 파일을 바꾸지 않아요.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      job: { type: 'string', enum: ['status', 'image'] },
+      id: { type: 'string' },
+      i: { type: 'integer' },
+      size: { type: 'integer' },
+      thumb: { type: 'object', description: '{root, dir, name, size}' },
+      list_dir: { type: 'object', description: '{root, dir}' },
+      engine_status: { type: 'object', description: '{gemini_model}' },
+      svg_read: { type: 'object', description: '{root, dir, name} — 폴더의 SVG 글 내용' },
+    },
+  },
+  annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+}];
+
+function listImages() {
+  const out = [];
+  if (!fs.existsSync(GEN_DIR)) return out;
+  const walk = (d, depth) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory() && depth < 2) walk(p, depth + 1);
+      else if (/\.(png|jpe?g|webp)$/i.test(e.name)) out.push({ p, t: fs.statSync(p).mtimeMs });
+    }
+  };
+  walk(GEN_DIR, 0);
+  return out;
+}
+
+function runCodex(prompt, refs) {
+  return new Promise((resolve, reject) => {
+    if (!fs.existsSync(CODEX_JS)) return reject(new Error('Codex CLI를 찾지 못했어요. npm으로 @openai/codex 를 설치했는지 확인해 주세요.'));
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-image-'));
+    const files = (refs || []).slice(0, 4).map((b64, i) => {
+      const s = String(b64);
+      const f = path.join(work, `ref${i + 1}.png`);
+      if (s.length < 1024 && (/^[A-Za-z]:[\\/]/.test(s) || (s[0] === '/' && fs.existsSync(s)))) { if (!fs.existsSync(s)) return null; fs.copyFileSync(s, f); return f; }  // 파일 경로도 허용 (예: C:\Users\82104\mcp-servers\brand\sheet_huin.png)
+      fs.writeFileSync(f, Buffer.from(s.replace(/^data:[^,]+,/, ''), 'base64'));
+      return f;
+    }).filter(Boolean);
+    const args = [CODEX_JS, 'exec', '--json', '--skip-git-repo-check', '--ephemeral', '-s', 'read-only', '-c', `model_reasoning_effort="${process.env.CODEX_EFFORT || 'low'}"`, '-C', work];  // 그림만 그리면 되니 생각은 짧게 → 빨라짐
+    files.forEach(f => args.push('-i', f));
+    args.push('-');
+    const child = spawn(process.execPath, args, { cwd: work, windowsHide: true, env: process.env });
+    let out = '', err = '';
+    const timer = setTimeout(() => { child.kill(); reject(new Error('이미지 생성이 너무 오래 걸려서 멈췄어요. 다시 시도해 주세요.')); }, TIMEOUT_MS);
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* 무시 */ }
+      resolve({ code, out, err });
+    });
+    child.stdin.end(prompt);
+  });
+}
+
+/* ---- Nano Banana 3 (Google Gemini API) 엔진: 키는 이 PC의 ~/.codex-image/keys.json 에만 (2026-12-11 Stock Mate) ---- */
+const KEY_FILE = path.join(os.homedir(), '.codex-image', 'keys.json');
+const GEM_DEFAULT = process.env.GEMINI_IMAGE_MODEL || 'gemini-nano-banana-3';
+function readKeys() { try { return JSON.parse(fs.readFileSync(KEY_FILE, 'utf8')) || {}; } catch { return {}; } }
+function geminiKey() { return readKeys().gemini || process.env.GEMINI_API_KEY || ''; }
+function writeKey(provider, key) {
+  const k = readKeys(); if (key) k[provider] = key; else delete k[provider];
+  fs.mkdirSync(path.dirname(KEY_FILE), { recursive: true }); fs.writeFileSync(KEY_FILE, JSON.stringify(k), { mode: 0o600 });
+}
+const GEM_API = 'https://generativelanguage.googleapis.com/v1beta';
+async function gemFetch(url, opt = {}, ms = 180000) {
+  const ac = new AbortController(); const t = setTimeout(() => ac.abort(), ms);
+  try { const r = await fetch(url, { ...opt, signal: ac.signal, headers: { 'x-goog-api-key': geminiKey(), 'Content-Type': 'application/json', ...(opt.headers || {}) } }); const j = await r.json().catch(() => ({})); return { ok: r.ok, status: r.status, j }; }
+  finally { clearTimeout(t); }
+}
+function refPart(b64) {
+  const s = String(b64);
+  if (s.length < 1024 && /^[A-Za-z]:[\\/]/.test(s)) { if (!fs.existsSync(s)) return null; return { inlineData: { mimeType: /\.jpe?g$/i.test(s) ? 'image/jpeg' : 'image/png', data: fs.readFileSync(s).toString('base64') } }; }
+  const data = s.replace(/^data:[^,]+,/, ''); return { inlineData: { mimeType: data.startsWith('/9j') ? 'image/jpeg' : 'image/png', data } };
+}
+async function geminiOne(text, refs, ratio, model) {
+  const parts = [{ text }, ...(refs || []).slice(0, 6).map(refPart).filter(Boolean)];
+  const body = (withCfg) => JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'], ...(withCfg ? { imageConfig: { aspectRatio: ratio || '1:1', imageSize: '2K' } } : {}) } });
+  const url = `${GEM_API}/models/${encodeURIComponent(model)}:generateContent`;
+  let r = await gemFetch(url, { method: 'POST', body: body(true) });
+  if (!r.ok && r.status === 400) r = await gemFetch(url, { method: 'POST', body: body(false) });  /* 설정 이름이 다르면 기본값으로 한 번 더 */
+  if (!r.ok) throw new Error(`Nano Banana: ${(r.j && r.j.error && r.j.error.message) || ('HTTP ' + r.status)}`.slice(0, 240));
+  const ps = ((((r.j.candidates || [])[0] || {}).content || {}).parts || []);
+  const im = ps.find(p => p.inlineData || p.inline_data); const d = im && (im.inlineData || im.inline_data);
+  if (!d || !d.data) { const why = ((r.j.candidates || [])[0] || {}).finishReason || (ps.find(p => p.text) || {}).text || ''; throw new Error('Nano Banana가 그림을 주지 않았어요' + (why ? ': ' + String(why).slice(0, 160) : '')); }
+  const dir = path.join(GEN_DIR, 'gemini', new Date().toISOString().slice(0, 10)); fs.mkdirSync(dir, { recursive: true });
+  const mime = d.mimeType || d.mime_type || 'image/png', file = path.join(dir, `nb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.${/jpe?g/.test(mime) ? 'jpg' : 'png'}`);
+  fs.writeFileSync(file, Buffer.from(d.data, 'base64'));
+  return { file, mime, data: d.data };
+}
+async function generateGemini({ prompt, ratio, list, count, reference_images, bgNote, model }) {
+  if (!geminiKey()) throw new Error('Nano Banana 3가 연결되지 않았어요. Stock Mate 설정에서 키를 연결해 주세요.');
+  const m = model || GEM_DEFAULT, out = [];
+  if (list) { for (const it of list) out.push(await geminiOne(`${prompt ? 'Shared direction for the whole set:\n' + String(prompt).slice(0, 9000) + '\n\n' : ''}This image:\n${String(it.prompt || '').slice(0, 2500)}${bgNote}`, reference_images, ratio, m)); }
+  else for (let i = 0; i < count; i++) out.push(await geminiOne(`${String(prompt).slice(0, 9000)}${bgNote}`, reference_images, ratio, m));
+  return out;
+}
+async function engineStatus(o = {}) {
+  const st = { codex: { installed: fs.existsSync(CODEX_JS), loggedIn: false, detail: '' }, gemini: { hasKey: !!geminiKey(), ok: false, model: (o && o.gemini_model) || GEM_DEFAULT, error: '' } };
+  if (st.codex.installed) {
+    st.codex.detail = await new Promise(res => { let s1 = ''; const ch = spawn(process.execPath, [CODEX_JS, 'login', 'status'], { windowsHide: true, env: process.env }); const t = setTimeout(() => { ch.kill(); res(s1 || 'timeout'); }, 15000); ch.stdout.on('data', d => s1 += d); ch.stderr.on('data', d => s1 += d); ch.on('close', () => { clearTimeout(t); res(s1); }); ch.on('error', () => { clearTimeout(t); res(s1); }); });
+    st.codex.loggedIn = /logged in/i.test(st.codex.detail) && !/not logged in/i.test(st.codex.detail);
+    st.codex.detail = String(st.codex.detail).replace(/[\w.+-]+@[\w.-]+/g, '').trim().slice(0, 120);
+  }
+  if (st.gemini.hasKey) {
+    try { const r = await gemFetch(`${GEM_API}/models/${encodeURIComponent(st.gemini.model)}`, { method: 'GET' }, 20000); st.gemini.ok = r.ok; if (!r.ok) st.gemini.error = String((r.j && r.j.error && r.j.error.message) || ('HTTP ' + r.status)).slice(0, 200); }
+    catch (e) { st.gemini.error = String((e && e.message) || e).slice(0, 200); }
+    const k = geminiKey(); st.gemini.masked = k ? '••••' + k.slice(-4) : '';
+  }
+  return st;
+}
+
+/* 한 번의 Codex 실행으로 여러 장(items)을 차례로 그릴 수 있음 → 실행 준비 시간을 아끼고, 같은 대화 안이라 그림체도 더 비슷해짐.
+   그림은 이 실행의 thread 폴더(generated_images/<thread_id>)에서만 가져옴 → 동시에 여러 개 돌려도 섞이지 않음 */
+let ACTIVE = 0;  // 지금 돌고 있는 Codex 실행 수
+async function generate({ prompt, ratio = '1:1', n = 1, reference_images = [], items = null, quality = '', keep_bg = false, engine = 'codex', model = '', save_to = null }) {
+  const list = Array.isArray(items) && items.length ? items.slice(0, 4) : null;
+  if (!list && (!prompt || !String(prompt).trim())) throw new Error('어떤 이미지를 만들지 적어 주세요.');
+  const count = list ? list.length : Math.max(1, Math.min(4, Number(n) || 1));
+  const before = new Set(listImages().map(x => x.p));
+  const start = Date.now() - 1000;
+  const qNote = quality === 'high' ? 'Use the highest quality setting of the image tool. ' : '';
+  /* 2026-12-16 한 장만 다시 그릴 때(고치기·색 바꿔 다시 그리기·선택 다시 그리기)는 save_to가 items가 아니라 바깥에 온다.
+     전에는 이 경우를 보지 않아 흰 배경으로 그렸고, 흰색 채움(fill)이라 팔과 몸 사이 틈이 흰색으로 막힌 채 저장됐다(태권도 세트). */
+  const keyBg = (list ? list.some(it => it && it.save_to && it.save_to.fill) : false) || !!(save_to && save_to.fill);  /* 흰색 채움 시리즈: 배경을 마젠타로 → 흰 면과 빈틈을 확실히 구분 (2026-11-09) */
+  const bgNote = keep_bg ? '\n\nFINAL RULE: this is a complete image with its own real background or scene; paint the background exactly as described above (do not make it plain white, do not make it transparent).' : keyBg
+    ? '\n\nFINAL RULE, overrides everything above (including any white-background or green-hole rule, and any attached image that shows a white or transparent background): paint the ENTIRE background solid pure magenta #FF00FF, fully opaque, including every see-through gap inside the drawing (between arms and body, between legs, inside a swing, frame, handle or loop). White parts of the subject stay white. Never use magenta or bright pink inside the subject. The magenta is removed later.'
+    : '\n\nFINAL RULE, overrides everything above: generate every image with a fully opaque, solid pure white background. Never use a transparent background; the background is removed later.';  /* 투명으로 받으면 흰 면까지 지워짐 (2026-11-07) */
+  const refNote = reference_images.length ? `${reference_images.length} reference image(s) are attached. Use them exactly as the descriptions say (style references unless stated otherwise).\n` : '';
+  const ask = list
+    ? `Use your built-in image generation tool (not code, not scripts) to create ${count} separate images, one tool call per image, strictly in this order (Image 1 first). Each image: ${SIZE_HINT[ratio] || ratio}.
+${qNote}${refNote}Do not run shell commands and do not write files yourself. Keep every image in the same consistent style. Reply with one short line when all ${count} are done.
+
+${(prompt ? `Shared direction for all images:\n${String(prompt).slice(0, 9000)}\n\n` : '')}${list.map((it, i) => `Image ${i + 1}:\n${String(it.prompt || '').slice(0, 2500)}`).join('\n\n')}${bgNote}`
+    : `Use your built-in image generation tool (not code, not drawing with scripts) to create ${count === 1 ? 'one image' : `${count} separate images`}.
+Aspect ratio / framing: ${SIZE_HINT[ratio] || ratio}.
+${qNote}${refNote}Do not run shell commands. Do not write any files yourself — just generate the image(s). Reply with one short line when done.
+
+Image description:
+${String(prompt).slice(0, 6000)}${bgNote}`;
+  if (engine === 'gemini') return generateGemini({ prompt, ratio, list, count, reference_images, bgNote, model });
+  ACTIVE++; let r; try { r = await runCodex(ask, reference_images); } finally { ACTIVE--; }
+  const tid = ((r.out || '').match(/"thread_id"\s*:\s*"([^"]+)"/) || [])[1];
+  let fresh = [];
+  if (tid && fs.existsSync(path.join(GEN_DIR, tid))) {
+    const d = path.join(GEN_DIR, tid);
+    fresh = fs.readdirSync(d).filter(f => /\.(png|jpe?g|webp)$/i.test(f)).map(f => ({ p: path.join(d, f), t: fs.statSync(path.join(d, f)).mtimeMs })).sort((a, b) => a.t - b.t);
+  } else if (!tid && ACTIVE === 0) {  /* 이 실행의 폴더를 못 찾았을 때만, 그리고 동시에 다른 실행이 없을 때만 새 그림을 가져옴 — 옆 실행 그림을 가져다 붙이던 중복 버그 방지 (2026-10-30) */
+    fresh = listImages().filter(x => !before.has(x.p) && x.t >= start).sort((a, b) => a.t - b.t);
+  }
+  fresh = fresh.slice(-count);
+  if (!fresh.length) {
+    const why = (r.err + r.out).match(/(rate limit|usage limit|not logged in|login|quota|policy|safety)[^\n"]{0,160}/i);
+    throw new Error(why ? `이미지를 만들지 못했어요: ${why[0]}` : 'Codex가 이미지를 만들지 않았어요. 잠시 후 다시 시도하거나 설명을 바꿔 주세요.');
+  }
+  return fresh.map(x => ({ file: x.p, mime: /\.jpe?g$/i.test(x.p) ? 'image/jpeg' : /\.webp$/i.test(x.p) ? 'image/webp' : 'image/png', data: fs.readFileSync(x.p).toString('base64') }));
+}
+
+/* 저장 폴더: 다운로드\Leewooyeon 아래만 (상위 폴더로 못 나가게) */
+const SAVE_ROOT = process.env.SM_SAVE_ROOT || '';   // Stock Mate 설치형: 쓰는 사람이 고른 저장 폴더. 정해지면 두 뿌리 모두 그 폴더
+const SAVE_FLAT = !!SAVE_ROOT && process.env.SM_SAVE_FLAT === '1';   // 세트 폴더를 고른 저장 폴더 바로 아래에(가운데 '_스톡메이트' 칸 없이)
+const OUT_ROOT = SAVE_ROOT || path.join(os.homedir(), 'Downloads', 'Leewooyeon');
+/* 미리캔버스 요소는 D:\미리캔버스 (D 드라이브가 없으면 다운로드\Leewooyeon\미리캔버스) */
+const MICAN_ROOT = SAVE_ROOT || (fs.existsSync('D:/') ? path.join('D:/', '미리캔버스') : path.join(OUT_ROOT, '미리캔버스'));
+const ASIDE_ROOT = path.join(os.homedir(), '.aside', 'u', '0', 'sessions');  // Aside 브라우저가 파일을 올릴 수 있는 곳 (세션 폴더 밖은 막힘)
+const rootOf = r => r === 'mican' ? MICAN_ROOT : r === 'aside' ? ASIDE_ROOT : OUT_ROOT;
+const clean = x => String(x || '').replace(/[<>:"|?*\x00-\x1f]/g, '').trim();
+function safeDir(dir, root) {
+  const base = rootOf(root); let parts = String(dir || '').split(/[\/]+/).map(clean).filter(p => p && p !== '.' && p !== '..');
+  if (SAVE_FLAT && parts[0] === '_스톡메이트') parts = parts.slice(1);   // 화면과 규칙은 '_스톡메이트/세트'로 말하고, 디스크에는 저장 폴더\세트 로 둔다
+  const full = path.join(base, ...parts);
+  if (!full.startsWith(base)) throw new Error('저장 위치가 올바르지 않아요.');
+  return full;
+}
+/* 나눠 받는 파일은 '이름.part'에 모았다가 마지막 조각(done)에서 진짜 이름으로 바꿈 → 중간에 끊겨도 깨진 파일이 안 남음 */
+function saveOnly({ dir, name, data, root, append, part, done }) {
+  const folder = safeDir(dir, root), file = clean(name).replace(/[\/]/g, '_') || `image_${Date.now()}.png`;
+  fs.mkdirSync(folder, { recursive: true });
+  const full = path.join(folder, file), target = part ? full + '.part' : full;
+  const buf = Buffer.from(String(data || '').replace(/^data:[^,]+,/, ''), 'base64');
+  if (append) fs.appendFileSync(target, buf); else fs.writeFileSync(target, buf);
+  if (part && done) { try { fs.rmSync(full, { force: true }); } catch { } fs.renameSync(target, full); }
+  return { file: full, folder, bytes: fs.statSync(part && !done ? target : full).size, done: !part || !!done };
+}
+const PY = process.env.PYTHON_BIN || path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python310', 'python.exe');
+const PROC = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'process_png.py');
+function processSave(srcFile, { root, dir, name, size, holes, fill, bake, lock }) {
+  const folder = safeDir(dir, root), file = clean(name).replace(/[\/]/g, '_') || `image_${Date.now()}.png`;
+  fs.mkdirSync(folder, { recursive: true });
+  const full = path.join(folder, file), tmp = full + '.part';
+  return new Promise((resolve, reject) => {
+    const ch = spawn(PY, [PROC, srcFile, tmp, String(size || 2048), fill ? 'fill' : holes ? 'holes' : 'auto'], { windowsHide: true });
+    let err = ''; ch.stderr.on('data', d => { err += d; });
+    ch.on('error', reject);
+    ch.on('close', code => {
+      if (code !== 0 || !fs.existsSync(tmp)) {  // 파이썬이 안 되면 원본 그대로라도 저장
+        try { fs.copyFileSync(srcFile, full); return resolve({ file: full, folder, processed: false, note: err.slice(0, 160) }); } catch (e) { return reject(e); }
+      }
+      let lockRep = null;   /* 색 장부 맞추기 결과: {snapped:[[원래 색, 장부 색, 차이]], off:[장부 밖 색]} */
+      const finish = baked => { try { fs.rmSync(full, { force: true }); fs.renameSync(tmp, full); resolve({ file: full, folder, processed: true, ...(baked ? { baked: true } : {}), ...(baked && lockRep ? { lock: lockRep } : {}) }); } catch (e) { reject(e); } };
+      /* 2026-12-16 선이 또렷한 PNG로 다시 굽기(vectorize.py --bake): 화면이 '플랫하고 단순한 그림체'라고 알려 준 요소만(save_to.bake). 손그림·수채화는 절대 굽지 않는다. 작은 원본을 키우며 생긴 뭉개진 선과 면 얼룩을 벡터로 딴 모양으로 다시 칠한다.
+         질감·그라데이션이 있는 그림은 스스로 건너뛰고(원본과 다르면 안 바꿈), 실패해도 지금 파일 그대로 저장한다. */
+      if (!fill || bake !== true || process.env.SM_BAKE === '0') return finish(false);
+      const bk = tmp + '.bake'; let out = '', done = false; const end = ok => { if (done) return; done = true; clearTimeout(t); if (ok) { try { fs.rmSync(tmp, { force: true }); fs.renameSync(bk, tmp); } catch { ok = false; } } try { fs.rmSync(bk, { force: true }); fs.rmSync(bk + '.part', { force: true }); } catch { } finish(ok); };
+      const hexes = (Array.isArray(lock) ? lock : []).map(h => String(h || '').trim().toUpperCase()).filter(h => /^#[0-9A-F]{6}$/.test(h)).slice(0, 12);   /* 2026-12-16 색 장부: 구울 때 면 색을 장부의 값으로 정확히 맞춘다 */
+      let b; try { b = spawn(PY, [path.join(path.dirname(PROC), 'vectorize.py'), '--bake', tmp, bk, JSON.stringify(hexes.length ? { lock: hexes } : {})], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }); } catch { return finish(false); }
+      const t = setTimeout(() => { try { b.kill(); } catch { } end(false); }, 150000);
+      b.stdout.on('data', d => { out += d; }); b.on('error', () => end(false));
+      b.on('close', () => { let r = null; try { r = JSON.parse(out.trim().split('\n').pop()); } catch { } if (r && r.lock) lockRep = r.lock; end(!!(r && r.baked && fs.existsSync(bk))); });
+    });
+  });
+}
+/* 작업실에 보낼 작은 미리보기 (앱이 짧은 시간에 큰 데이터를 여러 번 받으면 요청을 끊어서) */
+async function previewOf(file, size = 320) {
+  const tmp = path.join(os.tmpdir(), `pv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.webp`);
+  await new Promise((res) => { const ch = spawn(PY, ['-c', `import sys
+from PIL import Image
+im=Image.open(sys.argv[1]).convert('RGBA');im.thumbnail((int(sys.argv[3]),int(sys.argv[3])));im.save(sys.argv[2],'WEBP',quality=78,method=4)`, file, tmp, String(size)], { windowsHide: true }); ch.on('close', res); ch.on('error', res); });
+  const src = fs.existsSync(tmp) ? tmp : file, data = fs.readFileSync(src).toString('base64'); try { if (src === tmp) fs.rmSync(tmp, { force: true }); } catch { }
+  return data;
+}
+function openDir(dir, root) {
+  const folder = safeDir(dir, root); fs.mkdirSync(folder, { recursive: true });
+  spawn('explorer', [folder], { detached: true, stdio: 'ignore' }).unref();
+  return { folder };
+}
+async function drawAndSave(a) {
+  const imgs = await generate(a);
+  /* save_to가 있으면 그린 첫 장을 바로 폴더에 저장 (흰 배경 투명 + 2048px) — 페이지가 큰 파일을 다시 보낼 필요 없음 */
+  let saved = null, saveErr = null; const savedList = [];
+  if (a.save_to && imgs[0]) { try { saved = await processSave(imgs[0].file, a.save_to); } catch (e) { saveErr = String((e && e.message) || e).slice(0, 200); } }
+  if (Array.isArray(a.items)) for (let i = 0; i < a.items.length; i++) {
+    const it = a.items[i], im = imgs[i];
+    if (!im) { savedList.push({ err: '그려지지 않음' }); continue; }
+    if (it && it.save_to) { try { const sv = await processSave(im.file, it.save_to); if (it.save_to.svg && sv && sv.file) { try { Object.assign(sv, await traceFile(PY, sv.file, sv.file.replace(/\.png$/i, '.svg'), it.save_to.svg)); } catch (e) { sv.svgErr = String((e && e.message) || e).slice(0, 160); } } savedList.push(sv); } catch (e) { savedList.push({ err: String((e && e.message) || e).slice(0, 200) }); } } else savedList.push(null);
+  }
+  return { imgs, saved, saveErr, savedList };
+}
+/* 비동기 작업 (Claude 앱은 로컬 서버 호출 하나를 3분에서 끊고, 동시에 한 호출만 받음)
+   start: 바로 jobId를 돌려주고 뒤에서 그림 / status: 진행 상황 / image: 다 그린 그림을 한 장씩 */
+const JOBS = new Map();
+const JOB_DIR = path.join(os.homedir(), '.codex-image-jobs');
+function jobLog(jid, j) { try { fs.mkdirSync(JOB_DIR, { recursive: true }); fs.writeFileSync(path.join(JOB_DIR, jid + '.json'), JSON.stringify({ job: jid, status: j.status, files: (j.files || []).filter(Boolean), tag: j.tag || null, at: j.at, done: j.done || null, error: j.error || null })); } catch { } }
+/* 오래된 기록 정리 (3일) */
+try { for (const f of fs.readdirSync(JOB_DIR)) { const fp = path.join(JOB_DIR, f); if (Date.now() - fs.statSync(fp).mtimeMs > 3 * 864e5) fs.rmSync(fp, { force: true }); } } catch { }
+const GROUP = Math.max(1, Number(process.env.CODEX_GROUP) || 1), PAR = Math.max(1, Number(process.env.CODEX_PAR) || 4);  // 한 Codex 실행에 몇 장 · 동시에 몇 실행
+function jobCall(a) {
+  const now = Date.now();
+  for (const [k, j] of JOBS) if (now - j.at > 60 * 60 * 1000) JOBS.delete(k);
+  if (a.job === 'start') {
+    /* 같은 요청이 다시 오면(연결이 끊겨 페이지가 재시도) 새로 그리지 않고 진행 중·완료된 같은 작업을 돌려줌 → Codex 사용량 낭비 방지 */
+    const sig = JSON.stringify({ ...a, job: undefined }).length + ':' + crypto.createHash('sha1').update(JSON.stringify({ ...a, job: undefined })).digest('hex');
+    for (const [k, j0] of JOBS) if (j0.sig === sig && now - j0.at < 20 * 60 * 1000 && j0.status !== 'error') return { job: k, status: j0.status, total: j0.total || null, dup: true };
+    const jid = 'j' + now.toString(36) + Math.random().toString(36).slice(2, 6);
+    const j = { at: now, status: 'running', sig, tag: a.tag || null }; JOBS.set(jid, j); jobLog(jid, j);
+    const args = { ...a }; delete args.job; delete args.tag;
+    /* 시리즈 통째로: 2장씩 묶어 4묶음 동시에 (2026-10-25 속도 개선: 한 장 25~60초라 차례로 그리면 20장에 10분+), 서버가 혼자 끝까지 그려서 폴더에 저장 (작업실 요청이 끊겨도 계속) */
+    if (Array.isArray(args.items) && args.items.length > 1) {
+      const items = args.items; j.total = items.length; j.files = new Array(items.length).fill(null); j.mimes = new Array(items.length).fill(null); j.savedList = new Array(items.length).fill(null); j.doneN = 0;
+      const groups = []; for (let i = 0; i < items.length; i += GROUP) groups.push(items.slice(i, i + GROUP).map((it, k) => ({ ...it, _i: i + k })));
+      let gi = 0;
+      /* 2026-12-16 한 컬렉션 = 한 손: anchor가 오면 첫 장을 먼저 그리고, 그 그림을 나머지 모든 장에 '기준 그림'으로 붙인다.
+         전에는 장마다 서로 본 적 없는 Codex 실행이 따로 그려서 피부색·머리색·그림체가 장마다 흔들렸다. anchor: 'style'(일러스트·투명 PNG) | 'shoot'(실사) */
+      const anchorKind = args.anchor === 'shoot' ? 'shoot' : args.anchor ? 'style' : ''; delete args.anchor; let anchorFile = null;
+      const ANOTE = anchorKind === 'shoot'
+        ? 'SAME SHOOT: the FIRST attached reference image is the first finished photograph of this same series. The new photograph comes from the same shoot: the same light, lens look and colour grade, and wherever the same person, room or props appear they are identical (face, hair, clothing, furniture, materials). Compose the new shot described below; do not repeat the reference\'s framing or pose.\n\n'
+        : 'STYLE ANCHOR: the FIRST attached reference image is the first finished artwork of this same collection. Match it exactly: the same line colour and weight, the same skin colour and hair colour, the same palette values, the same colouring and shading method, the same way of drawing faces, the same body proportions and level of detail, as if drawn by the same hand in the same sitting. It is a style reference only: the person, pose, framing and composition come from the description of each image, not from the anchor. Draw a different person wherever the description says so (age, sex, hairstyle, build, clothing) and never repeat the anchor\'s pose or furniture unless the description asks for it.\n\n';
+      const base = () => anchorFile ? { ...args, prompt: ANOTE + String(args.prompt || ''), reference_images: [anchorFile, ...(args.reference_images || []).slice(0, 3)] } : args;
+      const runGroup = async g => {
+        try { let r; for (let t = 0; ; t++) { try { r = await drawAndSave({ ...base(), items: g }); break; } catch (e) { const m = String((e && e.message) || e); if (t >= 2 || /usage limit|not logged in|login/i.test(m)) throw e; await new Promise(z => setTimeout(z, /rate|limit|too many|429|오래/i.test(m) ? 20000 : 3000)); } } /* 실패한 장은 2번까지 다시 그림 (2026-11-01: 'Codex가 이미지를 만들지 않았어요'로 빠진 장 때문에 40개 중 24~26개만 나오던 문제). 사용 한도 소진은 다시 해도 안 되니 바로 멈춤 */ g.forEach((it, k) => { const im = r.imgs[k]; if (im) { j.files[it._i] = im.file; j.mimes[it._i] = im.mime; } j.savedList[it._i] = (r.savedList || [])[k] || null; j.doneN++; }); }
+        catch (e) { g.forEach(it => { j.savedList[it._i] = { err: String((e && e.message) || e).slice(0, 200) }; j.doneN++; }); j.error = String((e && e.message) || e).slice(0, 200); } };
+      const worker = async () => { while (gi < groups.length) await runGroup(groups[gi++]); };
+      const start = async () => {
+        if (anchorKind) { const g0 = groups[gi++]; await runGroup(g0); const f = j.files[g0[0]._i]; if (f && fs.existsSync(f)) { anchorFile = f; j.anchor = f; } }   /* 첫 장이 실패하면 기준 그림 없이 이어 간다 */
+        await Promise.all(Array.from({ length: Math.min(PAR, Math.max(1, groups.length - gi)) }, worker));
+      };
+      start().then(() => { j.status = 'done'; j.done = Date.now(); jobLog(jid, j); });
+      return { job: jid, status: 'running', total: items.length };
+    }
+    drawAndSave(args).then(r => { j.status = 'done'; j.files = r.imgs.map(i => i.file); j.mimes = r.imgs.map(i => i.mime); j.saved = r.saved; j.saveErr = r.saveErr; j.savedList = r.savedList; j.done = Date.now(); jobLog(jid, j); })
+      .catch(e => { j.status = 'error'; j.error = String((e && e.message) || e).slice(0, 300); j.done = Date.now(); jobLog(jid, j); });
+    return { job: jid, status: 'running' };
+  }
+  const j = JOBS.get(String(a.id || ''));
+  if (!j) { try { const d = JSON.parse(fs.readFileSync(path.join(JOB_DIR, String(a.id || '').replace(/[^\w]/g, '') + '.json'), 'utf8')); if (a.job === 'status') return { status: d.status === 'running' ? 'missing' : d.status, error: d.error, count: d.files.length, files: d.files, savedList: [], secs: 0 }; if (a.job === 'image' && d.files[Number(a.i) || 0]) return { pending: { file: d.files[Number(a.i) || 0], size: Number(a.size) || 320 }, meta: { i: Number(a.i) || 0, file: d.files[Number(a.i) || 0] } }; } catch { } return { status: 'missing', error: '작업을 찾지 못했어요 (앱을 다시 켰다면 다시 그려 주세요).' }; }
+  if (a.job === 'status') return { status: j.status, error: j.error || null, total: j.total || null, doneN: j.doneN || 0, count: (j.files || []).length, files: j.files || [], saved: j.saved || null, saveErr: j.saveErr || null, savedList: j.savedList || [], palette: j.palette || undefined, secs: Math.round(((j.done || now) - j.at) / 1000) };
+  if (a.job === 'image') {
+    const i = Number(a.i) || 0, f = (j.files || [])[i];
+    if (!f || !fs.existsSync(f)) return { status: 'missing', error: '그림 파일이 없어요.' };
+    return { pending: { file: f, size: Number(a.size) || 320 }, meta: { i, file: f } };
+  }
+  return { status: 'unknown' };
+}
+/* 2026-12-15 벡터 엔진 v2 (vectorize.py): 폴더의 PNG들을 말끔한 SVG로. 한 장에 5~15초라 작업(job)으로 돌리고 job status로 진행을 본다.
+   원본 PNG는 읽기만 한다. 결과는 <폴더>/<out>/<이름>.svg */
+function vecOne(src, dst, opts) {
+  return new Promise(res => {
+    const ch = spawn(PY, [path.join(path.dirname(PROC), 'vectorize.py'), src, dst, JSON.stringify(opts || {})], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+    let o = '', er = ''; ch.stdout.on('data', d => { o += d; }); ch.stderr.on('data', d => { er += d; });
+    const kill = setTimeout(() => { try { ch.kill(); } catch { } }, 240000);
+    ch.on('error', e => { clearTimeout(kill); res({ err: 'Python 실행 실패: ' + String((e && e.message) || e).slice(0, 120) }); });
+    ch.on('close', () => { clearTimeout(kill); try { const j = JSON.parse(o.trim().split(/\r?\n/).pop()); if (j.error) return res({ err: String(j.error).slice(0, 200) }); return res(j); } catch { } res({ err: ('SVG 변환 실패: ' + (er || o).slice(-200)) }); });
+  });
+}
+function vecStart(v) {
+  const folder = safeDir(v.dir, v.root); if (!fs.existsSync(folder)) throw new Error('폴더가 없어요.');
+  let names = Array.isArray(v.names) && v.names.length ? v.names.map(n => clean(n).replace(/[\/\\]/g, '_')) : fs.readdirSync(folder).filter(f => /\.png$/i.test(f)).sort();
+  names = names.filter(n => /\.png$/i.test(n)).slice(0, 80); if (!names.length) throw new Error('SVG로 바꿀 PNG가 없어요.');
+  const sub = clean(v.out == null ? 'svg' : v.out).replace(/[\/\\.]/g, ''), outDir = sub ? path.join(folder, sub) : folder; fs.mkdirSync(outDir, { recursive: true });
+  const now = Date.now(), jid = 'v' + now.toString(36) + Math.random().toString(36).slice(2, 6);
+  const j = { at: now, status: 'running', kind: 'vec', total: names.length, doneN: 0, files: [], savedList: new Array(names.length).fill(null), tag: v.tag || null }; JOBS.set(jid, j); jobLog(jid, j);
+  let k = 0;
+  const worker = async () => { while (k < names.length) { const i = k++, nm = names[i], src = path.join(folder, nm), dst = path.join(outDir, nm.replace(/\.png$/i, '.svg'));
+    let r; if (!fs.existsSync(src)) r = { err: 'PNG 파일이 없어요.' }; else r = await vecOne(src, dst, v.opts);
+    j.savedList[i] = r.err ? { name: nm, err: r.err } : { name: nm, svg: path.basename(dst), sub, bytes: r.bytes, colors: r.colors, nodes: r.nodes, paths: r.paths, sec: r.sec, palette: r.palette, lines: r.lines, simplified: !!r.simplified, w: r.w, h: r.h };
+    j.doneN++; } };
+  Promise.all([worker(), worker()]).then(async () => {
+    /* 세트 색 맞추기: 그림마다 조금씩 다르게 읽힌 같은 색(보라·검정·흰색)을 한 값으로 통일 (harmonize:false면 건너뜀) */
+    if (v.harmonize !== false && names.length > 1) { try { const h = await new Promise(res => { const ch = spawn(PY, [path.join(path.dirname(PROC), 'vectorize.py'), '--harmonize', outDir], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }); let o = ''; ch.stdout.on('data', d => { o += d; }); ch.on('error', () => res(null)); ch.on('close', () => { try { res(JSON.parse(o.trim().split(/\r?\n/).pop())); } catch { res(null); } }); });
+      if (h && h.palette) { j.palette = h.palette; const mp = h.map || {}; j.savedList.forEach(r => { if (r && r.palette) { r.palette = [...new Set(r.palette.map(c => mp[String(c).toUpperCase()] || c))]; if (Array.isArray(r.lines)) r.lines = [...new Set(r.lines.map(c => mp[String(c).toUpperCase()] || c))]; try { r.bytes = fs.statSync(path.join(outDir, r.svg)).size; } catch { } } }); } } catch { } }
+    j.status = 'done'; j.done = Date.now(); jobLog(jid, j); });
+  return { job: jid, status: 'running', total: names.length, folder: outDir };
+}
+function send(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', async line => {
+  line = line.trim();
+  if (!line) return;
+  let msg; try { msg = JSON.parse(line); } catch { return; }
+  const { id, method, params } = msg;
+  if (id === undefined || id === null) return;
+  if (method === 'initialize') {
+    send({ jsonrpc: '2.0', id, result: { protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'codex-image', version: '1.0.0' } } });
+  } else if (method === 'ping') {
+    send({ jsonrpc: '2.0', id, result: {} });
+  } else if (method === 'tools/list') {
+    send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+  } else if (method === 'tools/call') {
+    const name = params && params.name; let a = (params && params.arguments) || {};
+    if (name === 'read_result') {  /* 읽기만 허용: 아래 분기 중 읽는 것만 남기고, 하나도 없으면 거절 (그림 그리기로 떨어지지 않게) */
+      const r0 = {}; if (a.job === 'status' || a.job === 'image') { r0.job = a.job; r0.id = a.id; if (a.i != null) r0.i = a.i; if (a.size != null) r0.size = a.size; }
+      else if (a.thumb) r0.thumb = a.thumb; else if (a.list_dir) r0.list_dir = a.list_dir; else if (a.engine_status) r0.engine_status = a.engine_status; else if (a.svg_read) r0.svg_read = a.svg_read;
+      if (!Object.keys(r0).length) { send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'read_result는 job status/image, thumb, list_dir, engine_status, svg_read만 받아요.' }], isError: true } }); return; }
+      a = r0;
+    } else if (name !== 'generate_image') { send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'unknown tool' } }); return; }
+    try {
+      if (a.job) {
+        const r = jobCall(a);
+        if (r && r.pending) r.image = { data: await previewOf(r.pending.file, r.pending.size), mime: 'image/webp' };
+        if (r && r.image) { send({ jsonrpc: '2.0', id, result: { content: [{ type: 'image', data: r.image.data, mimeType: r.image.mime }, { type: 'text', text: JSON.stringify(r.meta) }], structuredContent: r.meta, isError: false } }); return; }
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.thumb) {  /* 폴더에 저장된 그림을 작게(미리보기) 돌려줌 — 작업실이 결과를 놓쳤을 때 폴더에서 다시 불러오기 */
+        const folder = safeDir(a.thumb.dir, a.thumb.root), full = path.join(folder, clean(a.thumb.name).replace(/[\/]/g, '_'));
+        if (!fs.existsSync(full)) { send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: '{"missing":true}' }], structuredContent: { missing: true }, isError: false } }); return; }
+        const data = await previewOf(full, Number(a.thumb.size) || 320);
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'image', data, mimeType: 'image/webp' }, { type: 'text', text: JSON.stringify({ file: full }) }], structuredContent: { file: full }, isError: false } });
+        return;
+      }
+      if (a.vectorize) {
+        const r = vecStart(a.vectorize);
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.svg_read) {
+        const folder = safeDir(a.svg_read.dir, a.svg_read.root), full = path.join(folder, clean(a.svg_read.name).replace(/[\/\\]/g, '_'));
+        let r;
+        if (!/\.svg$/i.test(full) || !fs.existsSync(full)) r = { missing: true };
+        else { const st = fs.statSync(full); r = st.size > 2500000 ? { tooBig: true, bytes: st.size } : { svg: fs.readFileSync(full, 'utf8'), bytes: st.size, file: full }; }
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.trace_svg) {  /* 폴더의 PNG → 팔레트 고정 SVG (서버에서 바로, 큰 그림을 주고받지 않음) */
+        const folder = safeDir(a.trace_svg.dir, a.trace_svg.root), full = path.join(folder, clean(a.trace_svg.name).replace(/[\/]/g, '_'));
+        if (!fs.existsSync(full)) throw new Error('PNG 파일이 폴더에 없어요.');
+        const keep = a.trace_svg.keepPng ? fs.readFileSync(full) : null;  /* 변환 때 PNG를 다시 쓰므로, 버튼 변환은 원본 PNG를 그대로 되돌림 */
+        const r = await traceFile(PY, full, full.replace(/\.png$/i, '.svg'), a.trace_svg);
+        if (keep) fs.writeFileSync(full, keep);
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.etsy_preview) {  /* 엣시 등록 이미지 4장: 폴더 원본으로 서버에서 바로 그림 → 폴더/etsy */
+        const o = a.etsy_preview, folder = safeDir(o.dir, o.root);
+        if (!fs.existsSync(folder)) throw new Error('시리즈 폴더가 없어요.');
+        /* 2026-12-14 컨셉 맞춤: 색은 세트 팔레트(palette 또는 그림에서 뽑음), 배경은 컨셉 배경 그림.
+           배경 그림은 Stock Mate 폴더(_스톡메이트)거나 bg_auto:true일 때 Codex가 한 장 그림(세트 그림 3장을 참고로, 가운데는 비운 밝은 배경). 같은 컨셉이면 etsy/_bg_concept.png를 다시 씀. 실패하면 세트 요소 무늬 배경으로 */
+        const pngs = (Array.isArray(o.files) && o.files.length ? o.files : fs.readdirSync(folder).filter(f => /\.png$/i.test(f))).map(f => path.join(folder, clean(f))).filter(p => fs.existsSync(p));
+        let bgPath = o.bg ? path.join(folder, clean(o.bg).replace(/[\/]+/g, '_')) : null, bgErr = '';
+        if (bgPath && !fs.existsSync(bgPath)) bgPath = null;
+        const wantBg = !bgPath && (o.bg_auto === true || (o.bg_auto !== false && (!!SAVE_ROOT || /_스톡메이트|stockmate/i.test(folder))));
+        if (wantBg) {
+          const ed = path.join(folder, 'etsy'); fs.mkdirSync(ed, { recursive: true });
+          const bp = path.join(ed, '_bg_concept.png'), key = JSON.stringify([o.cover, o.coverKo, o.style, o.palette, o.bg_prompt, o.label]);
+          try { if (fs.existsSync(bp) && fs.readFileSync(bp + '.json', 'utf8') === key) bgPath = bp; } catch {}
+          if (!bgPath) try {
+            const pal = (Array.isArray(o.palette) ? o.palette : []).filter(h => /^#?[0-9a-f]{3,6}$/i.test(String(h))).slice(0, 6);
+            const prompt = `A light, airy background image for an Etsy listing (portrait 4:5) of a digital clipart set titled "${clean(o.cover || 'Clipart Set')}"${o.coverKo ? ` (${clean(o.coverKo)})` : ''}.
+Concept and style: ${clean([].concat(o.style || []).join(', ')) || 'same as the attached clipart'}.${o.bg_prompt ? ` Extra direction: ${clean(o.bg_prompt).slice(0, 400)}.` : ''}
+Colors: ${pal.length ? 'use only this palette, softened to pastel tints: ' + pal.join(', ') : 'use the colors of the attached clipart, softened to pastel tints'}.
+Decorate only the outer edges with small, sparse motifs and soft shapes that belong to this concept, drawn in the same style as the attached clipart. The central 70% of the canvas must stay very light, calm and nearly empty because product images and text will be placed there.
+Overall: high brightness, low contrast, gentle and clean, flat digital look matching the clipart style.
+Do not draw any text, letters, numbers, logos, watermarks, labels, people or hands. Do not repeat the attached items as big main subjects; they are style and color reference only.`;
+            const r = await generate({ prompt, ratio: '4:5', keep_bg: true, reference_images: pngs.slice(0, 3), engine: o.engine === 'gemini' ? 'gemini' : 'codex' });
+            if (r && r[0] && r[0].file) { fs.copyFileSync(r[0].file, bp); fs.writeFileSync(bp + '.json', key); bgPath = bp; }
+          } catch (e) { bgErr = String((e && e.message) || e).slice(0, 200); }
+        }
+        const opts = JSON.stringify({ cover: o.cover || '', coverKo: o.coverKo || '', style: o.style || [], names: o.names || [], files: o.files || null, theme: o.theme || undefined, handle: o.handle == null ? undefined : String(o.handle), seal: o.seal == null ? undefined : String(o.seal),  /* 2026-12-12 Stock Mate: 표시 이름·낙관·테마 */
+          palette: Array.isArray(o.palette) ? o.palette.slice(0, 6) : undefined, palette_mode: o.palette_mode || undefined, label: o.label || undefined, hero: Array.isArray(o.hero) ? o.hero.slice(0, 2) : undefined, bg: bgPath || undefined });
+        const out = await new Promise((res, rej) => { let s1 = '', er = ''; const ch = spawn(PY, [path.join(path.dirname(PROC), 'etsy_preview.py'), folder, opts], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }); ch.stdout.on('data', d => s1 += d); ch.stderr.on('data', d => er += d); ch.on('close', c => c ? rej(new Error(er.slice(-300) || '미리보기 실패')) : res(s1)); ch.on('error', rej); });
+        const r = JSON.parse(out.trim().split(/\r?\n/).pop()); if (bgErr) r.bgErr = bgErr;
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.etsy_pack) {  /* 엣시 판매용 ZIP: 시리즈 폴더 PNG → 300dpi ZIP(19MB 이하로 나눔) + 라이선스 안내, 폴더/etsy 에 저장 */
+        const folder = safeDir(a.etsy_pack.dir, a.etsy_pack.root), nm = clean(a.etsy_pack.name || 'clipart').replace(/[^\w\-]+/g, '_').slice(0, 60) || 'clipart';
+        if (!fs.existsSync(folder)) throw new Error('시리즈 폴더가 없어요.');
+        const out = await new Promise((res, rej) => { let o = '', er = ''; const ch = spawn(PY, [path.join(path.dirname(PROC), 'etsy_pack.py'), folder, nm, String(a.etsy_pack.license || '')], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }); ch.stdout.on('data', d => o += d); ch.stderr.on('data', d => er += d); ch.on('close', c => c ? rej(new Error(er.slice(-300) || 'zip 실패')) : res(o)); ch.on('error', rej); });
+        const r = JSON.parse(out.trim().split('\n').pop());
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.engine_status) {
+        const r = await engineStatus(a.engine_status);
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.set_key) {  /* 키는 이 PC 파일에만 저장, 돌려줄 때는 끝 4자리만 */
+        const o = a.set_key, prov = o.provider === 'gemini' ? 'gemini' : '', key = String(o.key || '').trim();
+        if (!prov) throw new Error('알 수 없는 엔진이에요.');
+        if (key && !/^[A-Za-z0-9_\-]{20,120}$/.test(key)) throw new Error('키 모양이 이상해요. AI Studio에서 복사한 키를 그대로 붙여 넣어 주세요.');
+        writeKey(prov, key);
+        const r = { ok: true, provider: prov, connected: !!key, masked: key ? '••••' + key.slice(-4) : '' };
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.collect) {  /* Stock Mate: 만든 그림 원본을 한 폴더로 모음 → 엣시 묶음·컬렉션 (코덱스 생성 폴더·미캔 폴더·다운로드\\Leewooyeon 안 PNG만) */
+        const o = a.collect, folder = safeDir(o.dir, o.root || 'mican'); fs.mkdirSync(folder, { recursive: true });
+        const roots = [GEN_DIR, MICAN_ROOT, OUT_ROOT].map(r => path.resolve(r).toLowerCase() + path.sep), copied = [], skipped = [];
+        for (const f of (Array.isArray(o.files) ? o.files : []).slice(0, 200)) {
+          const src = path.resolve(String((f && f.src) || '')), low = src.toLowerCase();
+          if (!roots.some(r => low.startsWith(r)) || !/\.png$/i.test(src) || !fs.existsSync(src)) { skipped.push(String((f && f.src) || '')); continue; }
+          let nm = clean(String((f && f.name) || path.basename(src))).replace(/[\/\\:*?"<>|]/g, '_').slice(0, 90) || path.basename(src);
+          if (!/\.(png|jpe?g)$/i.test(nm)) nm += '.png';
+          let dst = path.join(folder, nm);
+          const asJpg = /\.jpe?g$/i.test(nm);
+          if (asJpg || Number(o.size) > 0) {   /* 2026-12-16 스톡 규격 저장: 이름이 .jpg면 사진 파일(JPG 품질 95), size가 오면 .png도 그 크기로(긴 변 2560px·4MP 이상까지 단계적으로 키움). Python이 안 되면 원본 PNG 그대로 */
+            const made = await new Promise(res => { let ch; try { ch = spawn(PY, [PROC, src, dst + '.part', String(Number(o.size) || 2560), asJpg ? 'plain:jpg' : 'plain:png'], { windowsHide: true }); } catch { return res(false); } const t = setTimeout(() => { try { ch.kill(); } catch { } res(false); }, 60000); ch.on('error', () => { clearTimeout(t); res(false); }); ch.on('close', c => { clearTimeout(t); res(c === 0 && fs.existsSync(dst + '.part')); }); });
+            if (made) { fs.rmSync(dst, { force: true }); fs.renameSync(dst + '.part', dst); } else { try { fs.rmSync(dst + '.part', { force: true }); } catch { } dst = dst.replace(/\.jpe?g$/i, '.png'); if (path.resolve(dst).toLowerCase() !== low) fs.copyFileSync(src, dst); }
+          }
+          else if (path.resolve(dst).toLowerCase() !== low) fs.copyFileSync(src, dst);
+          copied.push(dst);
+        }
+        const r = { folder, copied, skipped };
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.rename_dir) {  /* 시리즈 이름을 바꾸면 폴더 이름도 같이 */
+        const from = safeDir(a.rename_dir.from, a.rename_dir.root), to = safeDir(a.rename_dir.to, a.rename_dir.root);
+        let moved = false; if (fs.existsSync(from) && !fs.existsSync(to)) { fs.renameSync(from, to); moved = true; }
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ moved, folder: to }) }], structuredContent: { moved, folder: to }, isError: false } });
+        return;
+      }
+      if (a.list_dir) {
+        const folder = safeDir(a.list_dir.dir, a.list_dir.root), files = fs.existsSync(folder) ? fs.readdirSync(folder).filter(f => /\.png$/i.test(f)) : [];
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify({ files }) }], structuredContent: { folder, files }, isError: false } });
+        return;
+      }
+      if (a.process_only) {  /* 이미 그려진 Codex 원본 파일을 다시 정리해서 저장 (큰 파일을 주고받지 않음) */
+        const src = String(a.process_only.src || '');
+        if (!src.startsWith(GEN_DIR) || !fs.existsSync(src)) throw new Error('원본 그림 파일을 찾지 못했어요.');
+        const r = await processSave(src, a.process_only);
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      if (a.save_only || a.open_dir) {
+        const r = a.save_only ? saveOnly(a.save_only) : openDir(a.open_dir, a.root);
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false } });
+        return;
+      }
+      const { imgs, saved, saveErr, savedList } = await drawAndSave(a);
+      send({ jsonrpc: '2.0', id, result: {
+        content: [...imgs.map(i => ({ type: 'image', data: i.data, mimeType: i.mime })), { type: 'text', text: JSON.stringify({ files: imgs.map(i => i.file), saved, saveErr, savedList }) }],
+        structuredContent: { files: imgs.map(i => i.file), count: imgs.length, saved, saveErr, savedList },
+        isError: false,
+      } });
+    } catch (e) {
+      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: String((e && e.message) || e) }], isError: true } });
+    }
+  } else {
+    send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } });
+  }
+});

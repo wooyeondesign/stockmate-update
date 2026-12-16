@@ -1,0 +1,165 @@
+/* Stock Mate 자체 창(Electron): 바탕이 투명한 스케치북(큰 노트)과 포켓 노트. 둘 중 하나만 보인다.
+   그림 엔진·저장소·AI는 그대로 server.mjs(Node)가 맡고, 여기서는 창만 띄운다. */
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, shell, Notification, dialog, session } = require('electron');
+const path = require('path'), fs = require('fs'), http = require('http'), { spawn } = require('child_process');
+const APP = path.join(__dirname, '..');
+let UP = null; try { UP = require(path.join(APP, 'update-apply.cjs')); } catch { }   // 받아 둔 새 버전 갈아 끼우기·되돌리기
+const ICON = path.join(APP, 'stockmate.ico'), ICON_PNG = path.join(APP, 'ui', 'icon.png');
+const readJ = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; } };
+const CFG = readJ(path.join(__dirname, 'shell.json'));   // 설치할 때 적어 둔 것: node 경로, 포트, (선택) transparent:false
+const DATA = process.env.SM_DATA || (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'StockMate') : path.join(require('os').homedir(), '.stockmate'));
+try { app.setPath('userData', path.join(DATA, 'shell')); } catch { }
+try { app.commandLine.appendSwitch('disable-component-update'); app.commandLine.appendSwitch('disable-background-networking'); } catch { }   // 창 엔진이 혼자서 바깥(구글 업데이트 서버)에 접속하지 않게
+const WINF = path.join(DATA, 'shell', 'window.json'); const WS = readJ(WINF);   // 창 크기와 자리는 기록 폴더에
+const PORT = Number(process.env.SM_PORT || CFG.port || 47615), URL0 = `http://127.0.0.1:${PORT}/`;
+const CLEAR = CFG.transparent !== false;   // 투명 창. 화면이 까맣게 나오는 PC는 shell.json에 "transparent":false
+const MINW = 1040, MINH = 660, PW = 372, PH = 560;
+let win = null, pocket = null, tray = null, srv = null, quitting = false, told = false, maxed = false, normal = null;
+const HIDDEN = process.argv.includes('--sm-hidden');   // 트레이에 있다가 업데이트하려고 다시 켠 것: 창을 띄우지 않는다
+function relaunch(hidden) { if (quitting) return; app.relaunch({ args: process.argv.slice(1).filter(a => a !== '--sm-hidden').concat(hidden ? ['--sm-hidden'] : []) }); quit(true); }
+const getJ = p => new Promise(r => { const q = http.get(URL0 + p, { headers: { 'X-StockMate': '1' }, timeout: 1500 }, s => { let b = ''; s.on('data', d => b += d); s.on('end', () => { try { r(JSON.parse(b)); } catch { r(null); } }); }); q.on('error', () => r(null)); q.on('timeout', () => { q.destroy(); r(null); }); });
+
+const alive = () => new Promise(r => { const q = http.get(URL0 + 'api/health', { timeout: 1200 }, s => { let b = ''; s.on('data', d => b += d); s.on('end', () => { try { r(JSON.parse(b).app === 'stockmate'); } catch { r(false); } }); }); q.on('error', () => r(false)); q.on('timeout', () => { q.destroy(); r(false); }); });
+async function startServer() {
+  if (await alive()) return true;
+  const node = process.env.SM_NODE || (CFG.node && fs.existsSync(CFG.node) ? CFG.node : 'node');   // 설치 때 적어 둔 Node가 없어졌으면 PATH의 node로
+  let up = false, dead = false;
+  srv = spawn(node, [path.join(APP, 'server.mjs'), '--child'], { cwd: APP, windowsHide: true, stdio: 'ignore', env: { ...process.env, SM_NO_WINDOW: '1', SM_PORT: String(PORT) } });
+  srv.on('error', () => { srv = null; dead = true; });   // Node를 못 찾음
+  srv.on('exit', () => { srv = null; dead = true; if (up && !quitting) { quitting = true; saveState(); app.quit(); } });   // 쓰는 중에 서버가 꺼지면(설치 프로그램이 끄라고 했거나 죽었거나) 창도 같이 끝낸다. 시작하다 꺼진 것은 아래에서 알린다
+  for (let i = 0; i < 60 && !dead; i++) { if (await alive()) return (up = true); await new Promise(r => setTimeout(r, 250)); }
+  return false;
+}
+/* 저장해 둔 자리가 지금 화면 안에 있을 때만 쓴다(모니터를 뺀 뒤에도 창이 밖으로 나가지 않게) */
+const onScreen = r => { if (!r || !(r.width > 100)) return false; const d = screen.getDisplayMatching(r).workArea; return r.x + 120 < d.x + d.width && r.y + 60 < d.y + d.height && r.x + r.width > d.x + 120 && r.y >= d.y - 20; };
+const prefs = { webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, spellcheck: false, backgroundThrottling: false } };   // 안 보일 때도 그리던 일이 느려지지 않게
+
+function bigWindow() {
+  if (win) return win;
+  const b = onScreen(WS.bounds) && WS.bounds.width >= MINW ? WS.bounds : { width: 1440, height: 930 };
+  win = new BrowserWindow({ ...b, minWidth: MINW, minHeight: MINH, frame: false, transparent: CLEAR, hasShadow: !CLEAR, backgroundColor: CLEAR ? '#00000000' : '#dfe3ea', maximizable: false, fullscreenable: false, show: false, icon: fs.existsSync(ICON) ? ICON : ICON_PNG, title: 'Stock Mate', ...prefs });
+  /* 작업 표시줄 아이콘: 실행 파일이 창 엔진(Electron) 것이라 그대로 두면 원자 모양 기본 아이콘이 뜬다. 이 창의 작업 표시줄 단추에 Stock Mate 아이콘과 다시 실행할 명령을 직접 알려 준다 */
+  if (process.platform === 'win32' && fs.existsSync(ICON)) { try { win.setIcon(nativeImage.createFromPath(ICON)); } catch { } try { win.setAppDetails({ appId: 'app.stockmate.desktop', appIconPath: ICON, appIconIndex: 0, relaunchCommand: '"' + process.execPath + '"', relaunchDisplayName: 'Stock Mate' }); } catch { } }
+  win.removeMenu(); win.loadURL(URL0 + '?shell=1' + (CLEAR ? '' : '&solid=1'));
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', (e, url) => { if (!url.startsWith(URL0)) { e.preventDefault(); if (/^https:\/\//.test(url)) shell.openExternal(url); } });
+  win.webContents.on('will-prevent-unload', e => e.preventDefault());   // 화면의 '그리는 중이면 닫지 마세요' 장치가 끝내기까지 막지 않게(끝내기 전에 여기서 따로 묻는다)
+  win.on('close', e => { if (quitting) return; e.preventDefault(); win.hide(); tellTray(); });   // 닫기 = 트레이로. 그리던 일은 계속된다
+  win.on('closed', () => { win = null; });
+  return win;
+}
+function pocketWindow() {
+  if (pocket) return pocket;
+  pocket = new BrowserWindow({ width: PW, height: PH, frame: false, resizable: false, maximizable: false, fullscreenable: false, show: false, skipTaskbar: true, alwaysOnTop: true, transparent: true, hasShadow: false, title: 'Stock Mate 포켓 노트', icon: fs.existsSync(ICON) ? ICON : ICON_PNG, webPreferences: { ...prefs.webPreferences, backgroundThrottling: true } });
+  pocket.loadURL(URL0 + 'pocket.html');
+  pocket.on('close', e => { if (quitting) return; e.preventDefault(); pocket.hide(); });
+  pocket.on('closed', () => { pocket = null; });
+  return pocket;
+}
+function tellTray() { if (told || !tray || !Notification.isSupported()) return; told = true; try { new Notification({ title: 'Stock Mate', body: '트레이에 있어요. 아이콘을 누르면 포켓 노트가 열려요.', icon: ICON_PNG }).show(); } catch { } }
+const loaded = (w, fn) => w.webContents.isLoading() ? w.webContents.once('did-finish-load', fn) : fn();
+/* 큰 노트와 포켓 노트는 서로 바꿔 가며 쓴다. 하나를 펴면 다른 하나는 접힌다 */
+function showBig() { if (pocket && pocket.isVisible()) { keepPocketPos(); pocket.hide(); } const w = bigWindow(); loaded(w, () => { if (w.isMinimized()) w.restore(); w.show(); w.focus(); }); }
+function showPocket() {
+  if (win && win.isVisible()) win.hide();
+  const p = pocketWindow(); let pos = WS.pocket;
+  if (!onScreen(pos && { ...pos, width: PW, height: PH })) {   // 처음에는 트레이 가까이
+    const tb = tray ? tray.getBounds() : { x: 0, y: 0, width: 0, height: 0 }, d = screen.getDisplayNearestPoint({ x: tb.x, y: tb.y }).workArea;
+    let x = Math.round(tb.x + tb.width / 2 - PW / 2), y = tb.y > d.y + d.height / 2 ? tb.y - PH - 8 : tb.y + tb.height + 8;
+    if (!tb.width) { x = d.x + d.width - PW - 16; y = d.y + d.height - PH - 16; }
+    pos = { x: Math.max(d.x + 8, Math.min(x, d.x + d.width - PW - 8)), y: Math.max(d.y + 8, Math.min(y, d.y + d.height - PH - 8)) };
+  }
+  p.setPosition(pos.x, pos.y); loaded(p, () => { p.show(); p.focus(); p.webContents.executeJavaScript('window.smRefresh&&window.smRefresh()').catch(() => { }); });
+}
+function keepPocketPos() { try { if (pocket) { const [x, y] = pocket.getPosition(); WS.pocket = { x, y }; } } catch { } }
+function trayClick() { if (pocket && pocket.isVisible()) { keepPocketPos(); pocket.hide(); } else showPocket(); }   // 트레이 아이콘: 포켓 노트를 꺼냈다 넣었다
+function toggleMax() {
+  if (!win) return;
+  if (!maxed) { normal = win.getBounds(); win.setBounds(screen.getDisplayMatching(normal).workArea); maxed = true; }
+  else { win.setBounds(onScreen(normal) ? normal : { width: 1440, height: 930 }); maxed = false; }
+}
+function saveState() { try { if (win) WS.bounds = maxed && normal ? normal : win.getBounds(); keepPocketPos(); fs.mkdirSync(path.dirname(WINF), { recursive: true }); fs.writeFileSync(WINF, JSON.stringify({ bounds: WS.bounds, pocket: WS.pocket })); } catch { } }
+async function quit(force) {
+  if (quitting) return;
+  if (force !== true && win) { const st = await inBig(STATUS).catch(() => null);   // 그리는 중이면 한 번 묻는다
+    if (st && st.busy && !quitting) { const r = await dialog.showMessageBox({ type: 'question', buttons: ['끝내기', '계속 그리기'], defaultId: 1, cancelId: 1, noLink: true, title: 'Stock Mate', message: '아직 그리는 중이에요.', detail: '지금 끝내면 그리던 세트가 멈춰요.' }); if (r.response !== 0) return; } }
+  if (quitting) return; quitting = true; saveState();
+  const s0 = srv; if (!s0) return app.quit();   // 우리가 띄운 서버만 끝낸다. 엔진까지 정리하도록 먼저 부탁하고, 안 들으면 끈다
+  let done = false; const fin = () => { if (done) return; done = true; app.quit(); }; s0.once('exit', fin);
+  try { const q = http.request(URL0 + 'api/quit', { method: 'POST', headers: { 'X-StockMate': '1' }, timeout: 1000 }); q.on('error', () => { }); q.end(); } catch { }
+  setTimeout(() => { try { s0.kill(); } catch { } fin(); }, 1800);
+}
+/* 큰 노트 화면에 대신 물어보기·시키기 */
+const inBig = code => { const w = bigWindow(); return new Promise(r => loaded(w, () => w.webContents.executeJavaScript(code, true).then(r, () => r(null)))); };
+const STATUS = `(()=>{const b=document.querySelector('#now .s1 b');const need=!document.getElementById('q')||!!document.querySelector('.egate');return{text:b?b.textContent.trim():'',busy:!!document.querySelector('#now .s1.on'),need}})()`;
+const MAKE = t => `(async()=>{const tab=document.querySelector('#tabs [data-tab="make"]');tab&&tab.click();await new Promise(r=>setTimeout(r,120));const q=document.getElementById('q'),go=document.getElementById('goBtn');if(!q||!go||document.querySelector('.egate'))return'setup';q.value=${JSON.stringify(t)};q.dispatchEvent(new Event('input',{bubbles:true}));await new Promise(r=>setTimeout(r,250));if(go.disabled)return'busy';go.click();await new Promise(r=>setTimeout(r,200));return document.querySelector('.smd')?'setup':'ok'})()`;   // 저장 폴더를 아직 안 정했으면 큰 노트에 묻는 창이 뜬다 → 'setup'
+
+/* 설치 때 만든 시작 파일이 업데이트를 먼저 갈아 끼운다(SM_BOOTED). 예전 설치본은 여기서 갈아 끼우고 한 번 다시 켠다 */
+let reboot = false; if (UP && !process.env.SM_BOOTED) { try { const r = UP.boot(); reboot = !!(r && (r.applied || r.rolledBack)); } catch { } }
+if (reboot) { app.relaunch(); app.exit(0); }
+else if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on('second-instance', () => showBig());
+  app.setAppUserModelId('app.stockmate.desktop');
+  app.whenReady().then(async () => {
+    try { session.defaultSession.setSpellCheckerEnabled(false); session.defaultSession.setSpellCheckerLanguages([]); } catch { }   // 맞춤법 사전을 바깥(구글)에서 받아 오지 않게
+    if (!(await startServer())) { if (UP && UP.rollbackIfTrial('server did not start')) { app.relaunch(); return app.exit(0); }   // 방금 끼운 새 버전이 켜지지 않으면 이전 버전으로 되돌리고 다시 켠다
+      dialog.showErrorBox('Stock Mate', '프로그램을 시작하지 못했어요. Node.js가 깔려 있는지 확인하고, 설치 폴더의 Debug.cmd를 실행해 보세요.'); return quit(true); }
+    // 트레이: 작은 크기 전용으로 그린 아이콘. 윈도우는 .ico 경로를 그대로 줘야 배율(100~250%)에 맞는 장을 고른다(줄여 넣으면 뭉개진다)
+    const TRAY_ICO = path.join(APP, 'tray.ico'), TRAY_PNG = path.join(APP, 'ui', 'tray.png');
+    const trayIcon = process.platform === 'win32' && fs.existsSync(TRAY_ICO) ? TRAY_ICO : fs.existsSync(TRAY_PNG) ? nativeImage.createFromPath(TRAY_PNG).resize({ width: 22, height: 22 }) : nativeImage.createFromPath(fs.existsSync(ICON) ? ICON : ICON_PNG).resize({ width: 18, height: 18 });
+    try { tray = new Tray(trayIcon); tray.setToolTip('Stock Mate');
+      tray.setContextMenu(Menu.buildFromTemplate([{ label: '큰 노트 펼치기', click: () => showBig() }, { label: '포켓 노트', click: () => showPocket() }, { type: 'separator' }, { label: '끝내기', click: () => quit() }]));
+      tray.on('click', trayClick); tray.on('double-click', showBig); } catch { }
+    ipcMain.on('sm-win', (e, what) => { const w = BrowserWindow.fromWebContents(e.sender);
+      if (what === 'show') return showBig(); if (what === 'pocket') return showPocket(); if (what === 'quit') return quit();
+      if (what === 'relaunch') return inBig(STATUS).then(st => { if (!st || !st.busy) relaunch(false); }); if (!w) return;
+      if (what === 'min') w.minimize(); else if (what === 'max') { if (w === win) toggleMax(); } else if (what === 'close') { if (w === pocket) { keepPocketPos(); w.hide(); tellTray(); } else w.close(); } });
+    ipcMain.handle('sm-bounds', e => { const w = BrowserWindow.fromWebContents(e.sender); return w ? w.getBounds() : null; });
+    ipcMain.on('sm-setbounds', (e, b, from) => { const w = BrowserWindow.fromWebContents(e.sender); if (!w || w !== win || !b) return; const cur = w.getBounds();
+      let { x, y, width, height } = { x: Math.round(b.x), y: Math.round(b.y), width: Math.round(b.width), height: Math.round(b.height) }; if (![x, y, width, height].every(Number.isFinite)) return;
+      if (width < MINW) { if (String(from).includes('w')) x = cur.x + cur.width - MINW; width = MINW; } if (height < MINH) { if (String(from).includes('n')) y = cur.y + cur.height - MINH; height = MINH; }
+      maxed = false; if (!process.env.SM_NOSET) w.setBounds({ x, y, width, height }); });
+    ipcMain.handle('sm-pick', async (e, start) => { const w = BrowserWindow.fromWebContents(e.sender); try { const o = { title: '그림을 저장할 폴더', buttonLabel: '이 폴더에 저장', properties: ['openDirectory', 'createDirectory'], ...(start && fs.existsSync(String(start)) ? { defaultPath: String(start) } : {}) }; const r = w ? await dialog.showOpenDialog(w, o) : await dialog.showOpenDialog(o); return r.canceled || !r.filePaths[0] ? null : r.filePaths[0]; } catch { return null; } });
+    ipcMain.handle('sm-status', () => (win ? inBig(STATUS) : null));
+    ipcMain.handle('sm-make', async (e, text) => { const r = await inBig(MAKE(String(text || '').slice(0, 600))); if (r !== 'ok' && r !== 'busy') showBig(); return r; });   // 포켓에서 시키면 큰 노트가 뒤에서 그린다. 준비가 안 됐으면 큰 노트를 펴서 보여 준다
+    if (HIDDEN) bigWindow(); else showBig();
+    /* 트레이에 들어가 있는 동안 새 버전이 준비되면(그리는 중이 아니면) 조용히 다시 켜서 갈아 끼운다 */
+    setInterval(async () => { if (quitting || (win && win.isVisible()) || (pocket && pocket.isVisible())) return; const u = await getJ('api/update'); if (!u || u.status !== 'ready' || u.auto === false) return;
+      const st = await inBig(STATUS).catch(() => null); if (st && !st.busy && !(win && win.isVisible()) && !(pocket && pocket.isVisible())) relaunch(true); }, Number(process.env.SM_UPDATE_TRAY_MS || 300000));
+    if (process.env.SM_XT) setTimeout(async () => { try { const X = process.env.SM_XT, wait = ms => new Promise(r => setTimeout(r, ms));   // 진짜 마우스 입력 시험: 단계마다 누를 좌표를 내주고, 밖에서 누른 뒤 화면이 어떻게 됐는지 적는다
+      const C = `const c=(s,n,o)=>{const e=typeof s==='string'?document.querySelector(s):s;if(!e)return{n,missing:true};const r=e.getBoundingClientRect();return{n,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),...(o||{})}};`;
+      const BIG = `({q:document.getElementById('q')?document.getElementById('q').value:null,focus:(document.activeElement||{}).id||'',tab:(document.querySelector('#tabs [aria-selected=true]')||{dataset:{}}).dataset.tab||'',lb:!document.getElementById('lb').hidden,lbview:(document.querySelector('#lb [data-lbview][aria-pressed=true]')||{dataset:{}}).dataset.lbview||'',tour:!document.getElementById('tour').hidden,tourStep:(document.querySelector('.tour .tip small')||{}).textContent||'',smd:!!document.querySelector('.smd'),runs:document.querySelectorAll('#runs .run').length})`;
+      const rounds = [
+        ['big', `[c('#q','입력칸'),c('.ex','예시 칩')]`], ['big', `[c('#guideBtn','? 단추')]`], ['big', `[c('.tour .tip [data-tournext]','둘러보기 다음')]`], ['big', `[c('.tour .tip [data-tourend]','둘러보기 건너뛰기')]`],
+        ['big', `[c('.sk-marks button:nth-child(2)','책갈피 내 그림체')]`], ['big', `[c('.sk-marks button:nth-child(1)','책갈피 만들기')]`], ['big', `[c('#runs .run .tile img','그림')]`], ['big', `[c('#lb [data-lbview="svg"]','크게 보기의 SVG')]`], ['big', `[c('#lb .lbbar button:last-of-type','크게 보기 닫기')]`],
+        ['big', `[c('.sk-grip.se','손잡이 끌어 키우기',{drag:[120,80]})]`], ['big', `[c('.sk-grip.w','왼쪽 손잡이 끌어 줄이기',{drag:[60,0]})]`],
+        ['big', `[c('.sk-wc button:nth-child(3)','창 단추: 크게')]`], ['big', `[c('.sk-wc button:nth-child(3)','창 단추: 원래대로')]`], ['big', `[c('.sk-wc button:nth-child(2)','창 단추: 포켓 노트로 접기')]`],
+        ['pocket', `[c('#t','포켓 입력칸',{type:'ab'})]`], ['pocket', `[c('#open','포켓: 큰 노트 펼치기')]`], ['big', `[c('#goBtn','만들기(저장 폴더를 처음 묻는다)')]`], ['big', `[c('.smd .ok','이 폴더로 시작')]`], ['big', `[c('.sk-wc button.x','창 단추: 닫기(트레이로)')]`]];
+      const out = [];
+      for (let k = 0; k < rounds.length; k++) { const [which, js] = rounds[k]; const w = which === 'pocket' ? pocket : win; if (!w) { out.push({ k, err: 'no window ' + which }); continue; }
+        const pts = await w.webContents.executeJavaScript(`(()=>{${C}return ${js}})()`); const b = w.getBounds(); fs.writeFileSync(X + 'points_' + k + '.json', JSON.stringify({ pts: pts.filter(p => !p.missing).map(p => ({ ...p, sx: b.x + p.x, sy: b.y + p.y })) }));
+        for (let i = 0; i < 60 && !fs.existsSync(X + 'done_' + k); i++) await wait(250); await wait(700);
+        out.push({ k, names: pts.map(p => p.n + (p.missing ? '(없음)' : '')), big: win ? await win.webContents.executeJavaScript(BIG).catch(() => null) : null, bigVisible: !!win && win.isVisible(), bigBounds: win ? win.getBounds() : null, cfg: fs.existsSync(path.join(DATA, 'config.json')) ? readJ(path.join(DATA, 'config.json')).saveRoot || '' : '', pocketVisible: !!pocket && pocket.isVisible(), pocketInput: pocket ? await pocket.webContents.executeJavaScript(`document.getElementById('t').value`).catch(() => null) : null }); }
+      fs.writeFileSync(X + 'result.json', JSON.stringify(out)); } catch (e) { fs.writeFileSync(process.env.SM_XT + 'err.txt', String(e && e.stack || e)); } quit(true); }, 6000);
+    if (process.env.SM_SHOT) setTimeout(async () => { try { const S = process.env.SM_SHOT; fs.writeFileSync(S + '_main.png', (await win.webContents.capturePage()).toPNG());
+      win.setBounds({ ...win.getBounds(), width: 1100, height: 700 }); await new Promise(r => setTimeout(r, 900)); fs.writeFileSync(S + '_small.png', (await win.webContents.capturePage()).toPNG());
+      const wait = ms => new Promise(r => setTimeout(r, ms)), T = {};
+      { const b0 = win.getBounds(), gx = b0.width - 46 + 1, gy = b0.height - 24 + 1, wc = win.webContents;   // 오른쪽 아래 손잡이를 잡고 안쪽으로 40,30 끌기(창 밖 좌표는 시험으로 못 보낸다)
+        await wc.executeJavaScript("window.__g={mv:0,lost:0,up:0,sx:[]};(g=>{g.addEventListener('pointermove',e=>{__g.mv++;__g.sx.push(e.screenX)});g.addEventListener('lostpointercapture',()=>__g.lost++);g.addEventListener('pointerup',()=>__g.up++)})(document.querySelector('.sk-grip.se'))");
+        wc.sendInputEvent({ type: 'mouseDown', x: gx, y: gy, globalX: b0.x + gx, globalY: b0.y + gy, button: 'left', clickCount: 1 }); await wait(300);
+        for (let i = 1; i <= 5; i++) { wc.sendInputEvent({ type: 'mouseMove', x: gx - i * 8, y: gy - i * 6, globalX: b0.x + gx - i * 8, globalY: b0.y + gy - i * 6, button: 'left' }); await wait(80); }
+        wc.sendInputEvent({ type: 'mouseUp', x: gx - 40, y: gy - 30, globalX: b0.x + gx - 40, globalY: b0.y + gy - 30, button: 'left', clickCount: 1 }); await wait(400); T.drag = { before: b0, after: win.getBounds(), g: await wc.executeJavaScript('window.__g') }; }
+      await win.webContents.executeJavaScript("smShell.bounds().then(b=>smShell.setBounds({x:b.x,y:b.y,width:300,height:200},'se'))"); await wait(400); T.min = win.getBounds();
+      toggleMax(); await wait(300); T.max = win.getBounds(); toggleMax(); await wait(300); T.back = win.getBounds();
+      T.scroll = await win.webContents.executeJavaScript("(async()=>{document.body.scrollTop=300;await new Promise(r=>setTimeout(r,200));const a=document.body.scrollTop;scrollTo({top:0});await new Promise(r=>setTimeout(r,300));return{down:a,afterScrollTo:document.body.scrollTop,gnbTop:Math.round(document.querySelector('.gnb').getBoundingClientRect().top),bodyTop:Math.round(document.body.getBoundingClientRect().top)}})()");
+      fs.writeFileSync(S + '_tests.json', JSON.stringify(T));
+      showPocket(); await new Promise(r => setTimeout(r, 2500)); fs.writeFileSync(S + '_pocket.png', (await pocket.webContents.capturePage()).toPNG());
+      fs.writeFileSync(S + '_state.json', JSON.stringify({ bigVisibleWhilePocket: win.isVisible(), pocketVisible: pocket.isVisible(), status: await inBig(STATUS) }));
+      if (process.env.SM_TEST_MAKE) { const r = await pocket.webContents.executeJavaScript("smShell.make('레몬 2개, 클립아트로')"); await wait(5000); fs.writeFileSync(S + '_make.json', JSON.stringify({ r, bigVisible: win.isVisible(), pocketVisible: pocket.isVisible(), status: await inBig(STATUS), pocketLine: await pocket.webContents.executeJavaScript("smRefresh().then(()=>document.querySelector('#stx').textContent)") })); }
+      showBig(); await new Promise(r => setTimeout(r, 600)); fs.appendFileSync(S + '_state.json', '\n' + JSON.stringify({ bigVisible: win.isVisible(), pocketVisibleWhileBig: pocket.isVisible() }));
+    } catch (e) { fs.writeFileSync(process.env.SM_SHOT + '_err.txt', String(e && e.stack || e)); } quit(true); }, Number(process.env.SM_SHOT_MS || 6000));
+  });
+  app.on('window-all-closed', () => { });
+  app.on('before-quit', () => { quitting = true; try { srv && srv.kill(); } catch { } });
+}

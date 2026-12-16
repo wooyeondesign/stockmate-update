@@ -1,0 +1,81 @@
+/* Stock Mate 업데이트 받기: 서버의 새 버전 목록(latest.json)을 확인하고, 바뀐 파일만 받아 검사한 뒤
+   기록 폴더\update\staged 에 모아 둔다. 다 모이면 pending.json 을 쓰고, 갈아 끼우기는 다음에 켤 때 update-apply.cjs 가 한다.
+   보내는 것은 없다(파일을 받아 오기만 한다). 받은 파일은 목록에 적힌 크기·SHA-256 과 같을 때만 쓴다. */
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
+const A = createRequire(import.meta.url)('./update-apply.cjs');
+
+/* 새 버전을 올려 두는 곳. 둘 다 보고 더 높은 버전을 쓴다 */
+const SOURCES = ['https://wooyeon.app/stockmate/update/', 'https://raw.githubusercontent.com/wooyeondesign/stockmate-update/main/'];
+const MAX_FILE = 80e6, MAX_ALL = 400e6;
+
+export function createUpdater({ DATA, log, isOn }) {
+  const U = (...a) => path.join(DATA, 'update', ...a);
+  const test = process.env.SM_UPDATE_URL;   /* 시험용: 다른 주소에서 받기 */
+  const sources = (test ? test.split(',') : SOURCES).map(s => s.trim().replace(/\/?$/, '/')).filter(s => /^https:\/\//.test(s) || (test && /^http:\/\/127\.0\.0\.1[:/]/.test(s)));
+  const S = { status: 'idle', latest: '', notes: [], done: 0, total: 0, checkedAt: 0, error: '' };
+  let busy = null;
+  const cur = () => A.version();
+  const get = async (url, ms) => { const r = await fetch(url, { signal: AbortSignal.timeout(ms), redirect: 'follow', cache: 'no-store' }); if (!r.ok) throw new Error('HTTP ' + r.status); return r; };
+
+  function valid(m) {
+    if (!m || m.app !== 'stockmate' || !A.okVer(m.version) || !Array.isArray(m.files) || !m.files.length || m.files.length > 3000) return false;
+    let all = 0; const seen = new Set();
+    for (const f of m.files) { if (!f || !A.okRel(f.p) || seen.has(f.p.toLowerCase()) || !/^[0-9a-f]{64}$/.test(String(f.h)) || !Number.isInteger(f.n) || f.n < 0 || f.n > MAX_FILE) return false; seen.add(f.p.toLowerCase()); all += f.n; }
+    return all <= MAX_ALL && m.files.some(f => f.p === 'version.json') && m.files.some(f => f.p === 'server.mjs');
+  }
+  async function newest() {
+    let best = null, reached = 0;
+    for (const base of sources) {
+      try { const m = await (await get(base + 'latest.json?t=' + Date.now(), 15000)).json(); reached++; if (valid(m) && (!best || A.cmp(m.version, best.m.version) > 0)) best = { m, base }; }
+      catch (e) { log('update', base, String(e && e.message || e).slice(0, 80)); }
+    }
+    return { best, reached };
+  }
+  const hashOf = f => new Promise((res, rej) => { const h = crypto.createHash('sha256'); fs.createReadStream(f).on('data', d => h.update(d)).on('end', () => res(h.digest('hex'))).on('error', rej); });
+  async function fetchOne(base, f, dir) {
+    const to = path.join(dir, f.p); fs.mkdirSync(path.dirname(to), { recursive: true });
+    if (fs.existsSync(to) && await hashOf(to) === f.h) return;   /* 지난번에 받다 만 것은 이어서 */
+    let last;
+    for (let k = 0; k < 3; k++) {
+      try {
+        const r = await get(base + 'f/' + f.h + '.bin', 120000); const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length !== f.n || crypto.createHash('sha256').update(buf).digest('hex') !== f.h) throw new Error('받은 파일이 목록과 달라요: ' + f.p);
+        const tmp = to + '.part'; fs.writeFileSync(tmp, buf); fs.renameSync(tmp, to); return;
+      } catch (e) { last = e; await new Promise(r => setTimeout(r, 800 * (k + 1))); }
+    }
+    throw last;
+  }
+  async function run() {
+    Object.assign(S, { status: 'checking', error: '' });
+    const { best, reached } = await newest(); S.checkedAt = Date.now();
+    if (!best) { Object.assign(S, reached ? { status: 'uptodate', latest: cur() } : { status: 'error', error: '업데이트 서버에 닿지 못했어요.' }); return; }
+    const m = best.m; S.latest = m.version; S.notes = (Array.isArray(m.notes) ? m.notes : []).slice(0, 12).map(x => String(x).slice(0, 200));
+    if (A.cmp(m.version, cur()) <= 0) { S.status = 'uptodate'; return; }
+    if (A.state().bad.includes(m.version)) { S.status = 'held'; return; }   /* 이 PC에서 켜지지 않아 되돌린 버전은 다시 받지 않는다 */
+    const pend = A.readJ(U('pending.json')); if (pend.version === m.version) { S.status = 'ready'; return; }
+    const need = []; for (const f of m.files) { const local = path.join(A.APP, f.p); let same = false; try { same = fs.statSync(local).size === f.n && await hashOf(local) === f.h; } catch { } if (!same) need.push(f); }
+    const dir = U('staged', m.version); try { for (const d of fs.readdirSync(U('staged'))) if (d !== m.version) fs.rmSync(U('staged', d), { recursive: true, force: true }); } catch { }
+    Object.assign(S, { status: 'downloading', done: 0, total: need.length });
+    const q = [...need]; const worker = async () => { for (let f; (f = q.shift());) { await fetchOne(best.base, f, dir); S.done++; } };
+    await Promise.all([worker(), worker(), worker()]);
+    const listed = new Set(m.files.map(f => f.p.toLowerCase()));
+    const remove = (Array.isArray(m.remove) ? m.remove : []).filter(p => A.okRel(p) && !listed.has(p.toLowerCase()) && fs.existsSync(path.join(A.APP, p))).slice(0, 500);
+    A.writeJ(U('pending.json'), { version: m.version, files: need.map(f => ({ p: f.p, h: f.h })), remove, notes: S.notes, at: new Date().toISOString() });
+    S.status = 'ready'; log('update ready', cur(), '→', m.version, need.length + '개');
+  }
+  function check() {
+    if (busy) return busy; if (!sources.length) { S.status = 'error'; S.error = '업데이트 주소가 없어요.'; return Promise.resolve(); }
+    busy = run().catch(e => { Object.assign(S, { status: 'error', error: String(e && e.message || e).slice(0, 160) }); log('update', S.error); }).finally(() => { busy = null; });
+    return busy;
+  }
+  /* 방금 갈아 끼웠거나 되돌린 일이 있으면 화면에 한 번 알린다 */
+  const just = () => { const l = A.readJ(U('last.json')); return l.version || l.rolledBack ? l : null; };
+  const seen = () => { try { fs.rmSync(U('last.json'), { force: true }); } catch { } };
+  const state = () => ({ current: cur(), auto: !!isOn(), ...S, just: just() });
+  const auto = () => { if (isOn()) check(); };
+  const t1 = setTimeout(auto, Number(process.env.SM_UPDATE_FIRST_MS || 15000)), t2 = setInterval(auto, 6 * 3600 * 1000); t1.unref && t1.unref(); t2.unref && t2.unref();
+  return { state, check, seen };
+}

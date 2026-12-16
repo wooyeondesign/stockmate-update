@@ -1,0 +1,44 @@
+# 엣시 판매 파일: 시리즈 폴더의 PNG를 300dpi 메타로 다시 저장해 ZIP으로 묶음 + 라이선스 안내
+# 엣시 디지털 파일 제한: 한 상품에 파일 최대 5개, 파일당 20MB → 전체가 5개×19MB 안에 들어갈 때까지 긴 변을 조금씩 줄임 (2026-11-01)
+import sys, os, io, zipfile, json
+from PIL import Image
+folder, name, lic = sys.argv[1], sys.argv[2], sys.argv[3]
+out = os.path.join(folder, 'etsy'); os.makedirs(out, exist_ok=True)
+for f in os.listdir(out):
+    if f.lower().endswith('.zip'): os.remove(os.path.join(out, f))  # 예전 ZIP 정리 (이름이 바뀌어도 중복 안 남게)
+pngs = sorted(f for f in os.listdir(folder) if f.lower().endswith('.png'))
+LIM, MAXF = 19 * 1024 * 1024, 5
+srcs = [Image.open(os.path.join(folder, f)) for f in pngs]
+long0 = max(max(im.size) for im in srcs)
+
+def encode(scale):
+    datas = []
+    for im in srcs:
+        im2 = im if scale >= 0.999 else im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.LANCZOS)
+        b = io.BytesIO(); im2.save(b, 'PNG', dpi=(300, 300), optimize=True); datas.append(b.getvalue())
+    return datas
+
+def pack(datas):
+    """파일당 19MB 이하로 순서대로 나눔 → 묶음 목록"""
+    groups, cur, size = [], [], 0
+    for i, dt in enumerate(datas):
+        if cur and size + len(dt) > LIM: groups.append(cur); cur, size = [], 0
+        cur.append(i); size += len(dt)
+    if cur: groups.append(cur)
+    return groups
+
+# 총 용량으로 필요한 축소 비율을 먼저 어림 → 몇 번 안에 5개 이하로
+datas = encode(1.0); groups = pack(datas); scale = 1.0
+total = sum(len(d) for d in datas)
+while len(groups) > MAXF and scale > 0.45:
+    scale = round(min(scale - 0.05, scale * ((MAXF * LIM * 0.92) / total) ** 0.5), 3)
+    datas = encode(scale); groups = pack(datas); total = sum(len(d) for d in datas)
+px = round(long0 * scale)
+zips = []
+for gi, g in enumerate(groups, 1):
+    p = os.path.join(out, f'{name}.zip' if len(groups) == 1 else f'{name}_part{gi}.zip')
+    with zipfile.ZipFile(p, 'w', zipfile.ZIP_STORED) as z:  # PNG는 이미 압축돼 있어 다시 압축해도 안 줄어듦
+        z.writestr('LICENSE_README.txt', lic)
+        for i in g: z.writestr(f'{name}_{i + 1:02d}.png', datas[i])
+    zips.append(p)
+print(json.dumps({'zips': [{'file': z, 'mb': round(os.path.getsize(z) / 1048576, 1)} for z in zips], 'count': len(pngs), 'folder': out, 'px': px, 'scaled': scale < 0.999, 'fits': len(groups) <= MAXF}, ensure_ascii=False))

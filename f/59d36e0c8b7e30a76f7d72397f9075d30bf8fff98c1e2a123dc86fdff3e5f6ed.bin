@@ -1,0 +1,8 @@
+/* Stock Mate 시작점(Edge 창 방식): 받아 둔 업데이트를 먼저 갈아 끼우고 프로그램(server.mjs)을 켠다.
+   새 버전이 아예 읽히지 않으면 바로 이전 버전으로 되돌리고 다시 켠다. */
+'use strict';
+const path = require('path'), { spawn } = require('child_process');
+let A = null; try { A = require('./update-apply.cjs'); A.boot(); } catch { }
+import('./server.mjs').catch(() => {
+  try { if (A && A.rollbackIfTrial('import failed')) spawn(process.execPath, [path.join(__dirname, 'start.cjs'), ...process.argv.slice(2)], { cwd: __dirname, detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch { }
+});

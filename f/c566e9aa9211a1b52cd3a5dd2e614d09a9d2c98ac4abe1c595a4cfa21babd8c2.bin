@@ -1,0 +1,357 @@
+# 엣시 등록용 미리보기 4장 (2000x2500, 4:5) — 시리즈 폴더의 원본 PNG를 바로 읽어 서버에서 그림 (작업실↔서버로 큰 그림을 주고받지 않음)
+# usage: etsy_preview.py <series folder> <json opts>
+#   opts: {cover, coverKo, style:[..], names:[{en,ko}], files:[png 파일명 순서(선택)], theme:'korean|winter|food|clean'(선택)}
+# 2026-12-14 v3: 컨셉 맞춤 — 색은 세트 팔레트(opts.palette 또는 요소 그림에서 뽑은 대표색), 배경은 컨셉 배경 그림(opts.bg) 또는 세트 요소 실루엣 무늬, 프레임 색·모서리 장식도 세트에서
+# 2026-10-31 v2: 요소 40개 기준 "꽉 찬 패키지" 표지 + 주제별 프레임(한국 전통·겨울·음식) + 큰 대표 요소 2개, 요소 목록은 카드 없이 이미지+이름 나열
+import sys, os, json, math, random
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+
+folder, opt = sys.argv[1], json.loads(sys.argv[2])
+HERE = os.path.dirname(os.path.abspath(__file__))
+FONTS = {w: os.path.join(HERE, 'fonts', f'Pretendard-{n}.otf') for w, n in [(500, 'Medium'), (600, 'SemiBold'), (700, 'Bold'), (800, 'ExtraBold')]}
+W, H = 2000, 2500
+# 2026-12-15 벡터 엔진 자가 점검: cover가 '__vectorize_selftest__'이면 미리보기 대신 폴더의 PNG를 vectorize.py로 SVG로 바꿔 <폴더>/svg에 두고 결과만 알려 준다
+# (서버를 다시 켜지 않고도 이 PC의 파이썬·numpy·Pillow에서 새 엔진이 도는지 확인하려고 둔 것. 평소에는 쓰이지 않는다)
+if str(opt.get('cover') or '') == '__vectorize_selftest__':
+    import PIL
+    res = []; outd = os.path.join(folder, 'svg')
+    try:
+        sys.path.insert(0, HERE); import vectorize as V
+        os.makedirs(outd, exist_ok=True)
+        for f in sorted(x for x in os.listdir(folder) if x.lower().endswith('.png')):
+            try:
+                svg, meta = V.run(os.path.join(folder, f), {'detail': ((opt.get('style') or ['normal'])[0] or 'normal')})
+                with open(os.path.join(outd, os.path.splitext(f)[0] + '.svg'), 'w', encoding='utf-8') as fh: fh.write(svg)
+                res.append({'name': f, 'bytes': meta['bytes'], 'colors': meta['colors'], 'nodes': meta['nodes'], 'sec': meta['sec'], 'palette': meta['palette']})
+            except Exception as e:
+                import traceback; res.append({'name': f, 'err': str(e)[:160], 'trace': traceback.format_exc()[-400:]})
+        hz = V.harmonize([os.path.join(outd, f) for f in sorted(os.listdir(outd)) if f.lower().endswith('.svg')]) if len(res) > 1 else None
+    except Exception as e:
+        import traceback; res.append({'err': 'import: ' + str(e)[:200], 'trace': traceback.format_exc()[-400:]}); hz = None
+    print(json.dumps({'files': [], 'folder': outd, 'count': len(res), 'set_palette': (hz or {}).get('palette'), 'vec': res, 'py': sys.version.split()[0], 'numpy': np.__version__, 'pillow': PIL.__version__}, ensure_ascii=False)); sys.exit(0)
+out_dir = os.path.join(folder, 'etsy'); os.makedirs(out_dir, exist_ok=True)
+
+files = opt.get('files') or sorted(f for f in os.listdir(folder) if f.lower().endswith('.png'))
+files = [f for f in files if os.path.exists(os.path.join(folder, f))]
+if not files: print(json.dumps({'error': 'PNG가 없어요'})); sys.exit(2)
+def load(f):
+    im = Image.open(os.path.join(folder, f)).convert('RGBA'); bb = im.getbbox(); im = im.crop(bb) if bb else im
+    im.thumbnail((1000, 1000), Image.LANCZOS); return im
+ims = [load(f) for f in files]; n = len(ims)
+names = opt.get('names') or []
+def nm(i):
+    a = names[i] if i < len(names) and isinstance(names[i], dict) else {}
+    ko = a.get('ko') or os.path.splitext(files[i])[0].split('_', 2)[-1].replace('_', ' ')[:12]
+    return a.get('en') or '', ko
+title = (opt.get('cover') or 'Korean Clipart').strip(); ko_title = (opt.get('coverKo') or '').strip()
+style = [s for s in (opt.get('style') or []) if s][:3]
+# 2026-12-12 Stock Mate: 표시 이름(handle)·낙관 글자(seal)를 옵션으로. 안 주면 작업실 기본(@wooyeondesign·우연), Stock Mate 폴더(_스톡메이트)면 이름 없이
+_sm = bool(os.environ.get('SM_SAVE_ROOT')) or '_스톡메이트' in folder or 'stockmate' in folder.lower()   # 설치형(SM_SAVE_ROOT)은 어느 폴더든 Stock Mate
+HANDLE = str(opt['handle']).strip() if opt.get('handle') is not None else ('' if _sm else '@wooyeondesign')
+SEAL = str(opt['seal']).strip()[:2] if opt.get('seal') is not None else ('' if _sm else '우연')
+
+# ── 주제(테마): 표지·배경·프레임이 주제에 맞게 ──
+blob = ' '.join([title, ko_title, folder, ' '.join(files[:40])]).lower()
+theme = opt.get('theme') or ('korean' if any(k in blob for k in ['한의', '한약', '전통', '자개', '문양', '한복', 'korean tradition', 'herbal', 'hanbok', 'oriental'])
+    else 'winter' if any(k in blob for k in ['겨울', '눈', '크리스마스', 'winter', 'christmas', 'snow'])
+    else 'food' if any(k in blob for k in ['간식', '음식', '김치', '김장', '요리', '라면', '국수', '빵', '과일', '디저트', '커피', '떡', 'food', 'snack', 'kimchi', 'dessert', 'ramen', 'noodle', 'bread', 'fruit', 'cake', 'coffee', 'cookie'])
+    else 'clean')
+TH = {
+    'korean': dict(paper=(243, 235, 220), ink=(43, 30, 22), sub=(128, 96, 70), mute=(156, 132, 108), acc=(150, 42, 32), acc2=(46, 84, 72), line=(150, 42, 32), label='HANBANG · KOREAN TRADITION'),
+    'winter': dict(paper=(240, 244, 248), ink=(28, 36, 52), sub=(96, 112, 136), mute=(140, 152, 170), acc=(64, 104, 168), acc2=(196, 72, 72), line=(120, 146, 186), label='WINTER COLLECTION'),
+    'food':   dict(paper=(250, 242, 228), ink=(48, 30, 18), sub=(140, 104, 76), mute=(160, 132, 106), acc=(206, 84, 48), acc2=(76, 128, 72), line=(206, 84, 48), label='FOOD CLIPART'),
+    'clean':  dict(paper=(246, 240, 229), ink=(35, 26, 18), sub=(138, 122, 104), mute=(154, 139, 121), acc=(194, 86, 58), acc2=(90, 110, 150), line=(194, 86, 58), label='CLIPART SET'),
+}[theme]
+import colorsys
+def _hex(h):
+    h = str(h).strip().lstrip('#')
+    if len(h) == 3: h = ''.join(c * 2 for c in h)
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4)) if len(h) == 6 and all(c in '0123456789abcdefABCDEF' for c in h) else None
+def _hls(c): return colorsys.rgb_to_hls(*[v / 255 for v in c])
+def _rgb(h, l, s): return tuple(int(round(v * 255)) for v in colorsys.hls_to_rgb(h % 1, max(0, min(1, l)), max(0, min(1, s))))
+def _lum(c): return 0.2126 * c[0] / 255 + 0.7152 * c[1] / 255 + 0.0722 * c[2] / 255
+def set_colors():
+    """세트의 실제 색: 요소 그림의 불투명 픽셀에서 외곽선(아주 어두움)·흰 면·무채색을 빼고 대표색 묶음을 뽑음"""
+    px = []
+    for im in ims[:40]:
+        a = np.asarray(im.resize((48, 48), Image.BILINEAR), np.float32)
+        m = a[..., 3] > 200; px.append(a[m][:, :3])
+    if not px: return []
+    P = np.concatenate(px)
+    if len(P) < 50: return []
+    mx, mn = P.max(1), P.min(1); L = (mx + mn) / 510; S = np.where(mx > 0, (mx - mn) / np.maximum(mx, 1), 0)
+    P = P[(L > 0.16) & (L < 0.93) & (S > 0.16)]
+    if len(P) < 30: return []
+    rng = np.random.default_rng(3); C = P[rng.choice(len(P), 6, replace=False)]
+    for _ in range(12):
+        lab = ((P[:, None, :] - C[None]) ** 2).sum(2).argmin(1)
+        C = np.array([P[lab == k].mean(0) if (lab == k).any() else C[k] for k in range(6)])
+    cnt = np.bincount(lab, minlength=6)
+    return [tuple(int(v) for v in C[k]) for k in np.argsort(-cnt) if cnt[k] > len(P) * 0.04]
+CONCEPT = 'theme'
+pal = [c for c in (_hex(h) for h in (opt.get('palette') or [])) if c][:6]
+src = pal or set_colors()
+if src and opt.get('palette_mode') != 'theme':
+    CONCEPT = 'palette' if pal else 'elements'
+    sat = sorted(src, key=lambda c: -(_hls(c)[2] * (1 - abs(_hls(c)[1] - 0.5))))
+    a1 = sat[0]; h1, l1, s1 = _hls(a1)
+    a2 = next((c for c in sat[1:] if min(abs(_hls(c)[0] - h1), 1 - abs(_hls(c)[0] - h1)) > 0.08), sat[1] if len(sat) > 1 else _rgb(h1 + 0.45, 0.5, s1))
+    if _lum(a1) > 0.5: a1 = _rgb(h1, 0.42, max(s1, 0.45))  # 흰 글씨가 올라가는 색이라 너무 밝으면 어둡게
+    h2, l2, s2 = _hls(a2)
+    if _lum(a2) > 0.6: a2 = _rgb(h2, 0.45, max(s2, 0.4))
+    TH = dict(TH)
+    TH.update(paper=_rgb(h1, 0.955, min(0.55, s1 * 0.6 + 0.15)), ink=_rgb(h1, 0.15, min(0.35, s1)), sub=_rgb(h1, 0.38, min(0.25, s1 * 0.5)),
+              mute=_rgb(h1, 0.56, min(0.16, s1 * 0.3)), acc=a1, acc2=a2, line=a1, colbg=_rgb(h2, 0.86, min(0.5, s2 * 0.7 + 0.1)))
+if opt.get('label'): TH = dict(TH); TH['label'] = str(opt['label']).upper()[:34]
+elif theme == 'clean' and style: TH = dict(TH); TH['label'] = (style[0] + ' collection').upper()[:34]
+INK, SUB, MUTE, ACC, ACC2, LINE = TH['ink'], TH['sub'], TH['mute'], TH['acc'], TH['acc2'], TH['line']
+
+_fc = {}
+def F(w, s):
+    k = (w, s)
+    if k not in _fc: _fc[k] = ImageFont.truetype(FONTS.get(w, FONTS[700]), s)
+    return _fc[k]
+def tw(text, font, track): return sum(font.getlength(c) for c in text) + track * max(0, len(text) - 1)
+def text(d, xy, s, w, size, fill, anchor='c', track=None):
+    """프리텐다드, 자간 -2.5%. anchor c·l·r, y = 기준선"""
+    font = F(w, size); tr = -size * 0.025 if track is None else track
+    width = tw(s, font, tr); x, y = xy
+    x = x - width / 2 if anchor == 'c' else x - width if anchor == 'r' else x
+    for c in s: d.text((x, y), c, font=font, fill=fill, anchor='ls'); x += font.getlength(c) + tr
+    return width
+def fit_size(s, w, start, maxw, minsize=16):
+    size = start
+    while size > minsize and tw(s, F(w, size), -size * 0.025) > maxw: size -= 2
+    return size
+def two_lines(s, w, size, maxw):
+    """긴 이름은 두 줄로 (단어 단위)"""
+    if tw(s, F(w, size), -size * .025) <= maxw or ' ' not in s: return [s]
+    ws = s.split(); best = None
+    for k in range(1, len(ws)):
+        a, b = ' '.join(ws[:k]), ' '.join(ws[k:]); m = max(tw(a, F(w, size), -size * .025), tw(b, F(w, size), -size * .025))
+        if best is None or m < best[0]: best = (m, [a, b])
+    return best[1]
+
+def paper():
+    rng = np.random.default_rng(7)
+    base = np.ones((H, W, 3), np.float32) * np.array(TH['paper'], np.float32)
+    grain = rng.normal(0, 5.5, (H, W, 1)).astype(np.float32)
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    r = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2)
+    vig = np.clip((r - 0.55) / 0.9, 0, 1)[..., None] * np.array([22, 30, 40], np.float32)
+    img = Image.fromarray(np.clip(base + grain - vig, 0, 255).astype(np.uint8), 'RGB').convert('RGBA')
+    fib = Image.new('RGBA', (W, H), (0, 0, 0, 0)); fd = ImageDraw.Draw(fib); rnd = random.Random(7)
+    for _ in range(420 if theme == 'korean' else 300):  # 한지 느낌은 섬유결을 더
+        x, y, l, a = rnd.random() * W, rnd.random() * H, 30 + rnd.random() * 110, rnd.random() * math.pi
+        fd.line([(x, y), (x + math.cos(a) * l, y + math.sin(a) * l)], fill=(138, 117, 86, 18), width=2)
+    img.alpha_composite(fib.filter(ImageFilter.GaussianBlur(0.6)))
+    if theme == 'winter':  # 옅은 눈송이 점
+        sn = Image.new('RGBA', (W, H), (0, 0, 0, 0)); sd = ImageDraw.Draw(sn)
+        for _ in range(160):
+            x, y, s = rnd.random() * W, rnd.random() * H, 3 + rnd.random() * 6; sd.ellipse((x - s, y - s, x + s, y + s), fill=(255, 255, 255, 150))
+        img.alpha_composite(sn)
+    return img
+def motif(img):
+    """세트 요소 실루엣을 아주 옅게 흩어 놓은 무늬 — 배경이 이 세트의 컨셉을 따라감"""
+    picks = list(range(min(n, 8))); rnd = random.Random(5)
+    if not picks: return img
+    lay = Image.new('RGBA', (W, H), (0, 0, 0, 0)); sp = 330; k = 0
+    for gy in range(-1, H // sp + 2):
+        for gx in range(-1, W // sp + 2):
+            im = ims[picks[k % len(picks)]]; k += 1
+            w, h = im.size; s = 150 / max(w, h); t = im.resize((max(1, int(w * s)), max(1, int(h * s))), Image.LANCZOS).rotate(rnd.uniform(-20, 20), resample=Image.BICUBIC, expand=True)
+            sil = Image.new('RGBA', t.size, ACC + (0,)); sil.putalpha(t.split()[3].point(lambda v: v * 0.075))
+            x = gx * sp + (sp // 2 if gy % 2 else 0) + rnd.uniform(-40, 40); y = gy * sp + rnd.uniform(-40, 40)
+            lay.alpha_composite(sil, (int(x), int(y))) if 0 <= x < W - 1 and 0 <= y < H - 1 else lay.paste(sil, (int(x), int(y)), sil)
+    img.alpha_composite(lay); return img
+def concept_bg():
+    """컨셉 배경 그림(opts.bg): 4:5에 꽉 채우고, 글·그림이 읽히게 가운데를 종이색으로 옅게 덮음"""
+    p = opt.get('bg')
+    if not p or not os.path.exists(str(p)): return None
+    try: b = Image.open(str(p)).convert('RGB')
+    except Exception: return None
+    k = max(W / b.width, H / b.height); b = b.resize((math.ceil(b.width * k), math.ceil(b.height * k)), Image.LANCZOS)
+    b = b.crop(((b.width - W) // 2, (b.height - H) // 2, (b.width - W) // 2 + W, (b.height - H) // 2 + H)).convert('RGBA')
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    r = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2)
+    veil = (np.clip(0.62 - r * 0.38, 0.18, 0.62) * 255).astype(np.uint8)
+    v = Image.new('RGBA', (W, H), TH['paper'] + (0,)); v.putalpha(Image.fromarray(veil, 'L')); b.alpha_composite(v)
+    return b
+BG = concept_bg()
+PAPER_IMG = BG if BG is not None else (motif(paper()) if CONCEPT != 'theme' or theme == 'clean' else paper())
+
+def corner_knot(d, cx, cy, s, col, flip_x=1, flip_y=1):
+    """한국 전통 모서리 장식: 꺾인 이중선 + 작은 매듭 점"""
+    for k, wv in ((0, 5), (18, 3)):
+        p = [(cx + flip_x * (k), cy + flip_y * (s)), (cx + flip_x * k, cy + flip_y * k), (cx + flip_x * s, cy + flip_y * k)]
+        d.line(p, fill=col, width=wv, joint='curve')
+    for t in (0.35, 0.65):
+        d.ellipse((cx + flip_x * s * t - 7, cy + flip_y * 9 - 7 - 0, cx + flip_x * s * t + 7, cy + flip_y * 9 + 7), outline=col, width=3)
+    d.rectangle((cx + flip_x * 34 - 9, cy + flip_y * 34 - 9, cx + flip_x * 34 + 9, cy + flip_y * 34 + 9), outline=col, width=3)
+def frame(img, pg):
+    d = ImageDraw.Draw(img)
+    if theme == 'korean':  # 단청 느낌 이중 테두리 + 모서리 매듭
+        d.rectangle((52, 52, W - 52, H - 52), outline=LINE + (200,), width=6)
+        d.rectangle((70, 70, W - 70, H - 70), outline=LINE + (120,), width=2)
+        for (x, y, fx, fy) in ((70, 70, 1, 1), (W - 70, 70, -1, 1), (70, H - 70, 1, -1), (W - 70, H - 70, -1, -1)): corner_knot(d, x, y, 120, LINE + (220,), fx, fy)
+    elif theme == 'food':  # 위·아래 체크무늬 띠
+        for y0 in (0, H - 36):
+            for x in range(0, W, 36): d.rectangle((x, y0, x + 35, y0 + 35), fill=(ACC + (55,)) if (x // 36) % 2 else (255, 255, 255, 0))
+        d.rounded_rectangle((60, 60, W - 60, H - 60), 28, outline=(120, 100, 80, 75), width=3)
+    else:  # 컨셉 프레임: 대표색 바깥선 + 둘째 색 안쪽 선
+        d.rounded_rectangle((52, 52, W - 52, H - 52), 34, outline=LINE + (150,), width=5)
+        d.rounded_rectangle((72, 72, W - 72, H - 72), 24, outline=ACC2 + (90,), width=2)
+    for s, x, anc in ((HANDLE, 120, 'l'), (pg, W - 120, 'r')):
+        if not s: continue
+        wdt = tw(s, F(600, 28), -0.7); x0 = x if anc == 'l' else x - wdt
+        d.rectangle((x0 - 14, 40, x0 + wdt + 14, 82), fill=TH['paper'] + (255,))
+        text(d, (x, 72), s, 600, 28, MUTE, anc)
+def corner_icons(img):
+    """2~4장 아래 두 모서리에 세트 대표 요소를 작게 — 프레임이 이 세트 것이 되게"""
+    if n < 2: return
+    a, b = (heroes + rest)[:2] if len(heroes + rest) >= 2 else (0, 1)
+    place(img, ims[a], 150, H - 150, 150, rot=-8); place(img, ims[b], W - 150, H - 150, 150, rot=8)
+def seal(img, cx, cy, s, txt='우연'):
+    """붉은 낙관(도장) — 한국 전통 테마 포인트"""
+    lay = Image.new('RGBA', (s, s), (0, 0, 0, 0)); d = ImageDraw.Draw(lay)
+    d.rounded_rectangle((0, 0, s - 1, s - 1), 10, fill=ACC + (235,))
+    d.rounded_rectangle((8, 8, s - 9, s - 9), 6, outline=(255, 240, 230, 220), width=3)
+    fs = int(s * 0.34)
+    for i, ch in enumerate(txt[:2]): text(d, (s / 2, s * (0.45 if i == 0 else 0.82)), ch, 800, fs, (255, 244, 236), 'c', 0)
+    lay = lay.rotate(-4, resample=Image.BICUBIC, expand=True); img.alpha_composite(lay, (int(cx - lay.width / 2), int(cy - lay.height / 2)))
+def place(img, im, cx, cy, box, rot=0, shadow=False):
+    w, h = im.size; k = box / max(w, h); t = im.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
+    if rot: t = t.rotate(rot, resample=Image.BICUBIC, expand=True)
+    if shadow:
+        a = t.split()[3].filter(ImageFilter.GaussianBlur(18)); sh = Image.new('RGBA', t.size, (60, 40, 20, 0)); sh.putalpha(a.point(lambda v: v * 0.28))
+        img.alpha_composite(sh, (round(cx - t.width / 2 + 10), round(cy - t.height / 2 + 22)))
+    img.alpha_composite(t, (round(cx - t.width / 2), round(cy - t.height / 2)))
+def shadow_card(img, box, r, fill):
+    sh = Image.new('RGBA', img.size, (0, 0, 0, 0)); sd = ImageDraw.Draw(sh)
+    sd.rounded_rectangle((box[0], box[1] + 14, box[2], box[3] + 14), r, fill=(80, 55, 30, 45))
+    img.alpha_composite(sh.filter(ImageFilter.GaussianBlur(26)))
+    ImageDraw.Draw(img).rounded_rectangle(box, r, fill=fill)
+def pill(d, s, cx, cy, w8, size, bg, fg, padx, h, line=False):
+    wdt = tw(s, F(w8, size), -size * 0.025) + padx * 2
+    box = (cx - wdt / 2, cy - h / 2, cx + wdt / 2, cy + h / 2)
+    if line: d.rounded_rectangle(box, h / 2, outline=bg, width=3)
+    else: d.rounded_rectangle(box, h / 2, fill=bg)
+    text(d, (cx, cy + size * 0.36), s, w8, size, bg if line else fg); return wdt
+def pills(d, arr, cy, w8, size, col, padx, h, gap):
+    ws = [tw(a, F(w8, size), -size * 0.025) + padx * 2 for a in arr]; x = (W - sum(ws) - gap * (len(arr) - 1)) / 2
+    for a, wv in zip(arr, ws): pill(d, a, x + wv / 2, cy, w8, size, col, col, padx, h, True); x += wv + gap
+def mark(img):
+    lay = Image.new('RGBA', (W * 2, H * 2), (0, 0, 0, 0)); d = ImageDraw.Draw(lay)
+    for y in range(0, H * 2, 190):
+        for x in range(-400, W * 2, 640): text(d, (x + (y // 190 % 2) * 320, y), 'PREVIEW · ' + HANDLE if HANDLE else 'PREVIEW', 700, 38, MUTE + (34,), 'l')
+    img.alpha_composite(lay.rotate(25, resample=Image.BICUBIC, center=(W, H)).crop((W // 2, H // 2, W // 2 + W, H // 2 + H)))
+def save(img, name):
+    p = os.path.join(out_dir, name); img.convert('RGB').save(p, 'JPEG', quality=90, dpi=(72, 72)); return p
+saved = []
+
+# 대표 요소 2개: 꽉 찬(불투명 면적이 큰) 그림을 크게
+def fill_ratio(im):
+    a = np.asarray(im.split()[3].resize((64, 64)), np.float32) / 255; return float(a.mean())
+# 대표 요소 = 시리즈 앞쪽(주제를 대표하는 소재) 중에서, 너무 네모난 상자·판(채움 85%↑)은 빼고 존재감 있는 것 2개. opts.hero로 직접 지정 가능
+cand = [i for i in range(min(n, 8)) if fill_ratio(ims[i]) < 0.85] or list(range(min(n, 8)))
+heroes = [int(h) for h in (opt.get('hero') or []) if 0 <= int(h) < n][:2] or (sorted(cand, key=lambda i: -fill_ratio(ims[i]))[:2] if n >= 6 else [])
+rest = [i for i in range(n) if i not in heroes]
+
+# ① 커버: 요소로 꽉 찬 패키지 + 가운데 타이틀 카드 + 큰 대표 요소 2개 + 주제 장식
+img = PAPER_IMG.copy(); d = ImageDraw.Draw(img)
+M = 100; cols = 6 if n > 24 else 5; rows = 8 if n > 24 else 7
+cw, ch = (W - M * 2) / cols, (H - M * 2) / rows
+cx0, cx1 = 1, cols - 2; ry0, ry1 = 2, rows - 3   # 가운데 비울 칸 (타이틀 카드)
+slots = [(q, r) for r in range(rows) for q in range(cols) if not (cx0 <= q <= cx1 and ry0 <= r <= ry1)]
+rnd = random.Random(11)
+seq = (rest * (len(slots) // max(1, len(rest)) + 1))[:len(slots)]
+for k, (q, r) in enumerate(slots):
+    place(img, ims[seq[k]], M + q * cw + cw / 2 + rnd.uniform(-14, 14), M + r * ch + ch / 2 + rnd.uniform(-14, 14), min(cw, ch) * rnd.uniform(0.86, 1.02), rot=rnd.uniform(-7, 7))
+frame(img, '01 / 04'); d = ImageDraw.Draw(img)
+bx0, by0 = M + cx0 * cw + 10, M + ry0 * ch + 10; bx1, by1 = M + (cx1 + 1) * cw - 10, M + (ry1 + 1) * ch - 10
+shadow_card(img, (bx0, by0, bx1, by1), 36, TH['paper'] + (255,)); d = ImageDraw.Draw(img)
+d.rounded_rectangle((bx0 + 20, by0 + 20, bx1 - 20, by1 - 20), 26, outline=LINE + (150,), width=3)
+if theme == 'korean':
+    for (x, y, fx, fy) in ((bx0 + 20, by0 + 20, 1, 1), (bx1 - 20, by0 + 20, -1, 1), (bx0 + 20, by1 - 20, 1, -1), (bx1 - 20, by1 - 20, -1, -1)): corner_knot(d, x, y, 70, LINE + (200,), fx, fy)
+bw = bx1 - bx0; mid = (bx0 + bx1) / 2
+words = title.split(); l1, l2 = title, ''
+if len(words) > 2: h2 = math.ceil(len(words) / 2); l1, l2 = ' '.join(words[:h2]), ' '.join(words[h2:])
+fs = min(fit_size(l1, 800, 132, bw - 160, 64), fit_size(l2, 800, 132, bw - 160, 64) if l2 else 132)
+y = by0 + 120; text(d, (mid, y), TH['label'], 700, 34, ACC, 'c', 2)
+if style: y += 72; pills(d, style, y - 12, 600, 30, MUTE, 24, 54, 12)
+y += fs * 1.05 + 26; text(d, (mid, y), l1, 800, fs, INK)
+if l2: y += fs * 1.05; text(d, (mid, y), l2, 800, fs, INK)
+if ko_title: y += 74; text(d, (mid, y), ko_title, 600, 44, SUB)
+y += 104; pill(d, f'{n} PNG', mid, y, 800, 62, ACC, (255, 255, 255), 50, 108)
+text(d, (mid, y + 104), 'Transparent  ·  300 DPI  ·  Commercial Use', 600, 34, SUB)
+if heroes:  # 대표 요소: 카드 아래 모서리에 크게 걸쳐서
+    place(img, ims[heroes[0]], bx0 + 40, by1 - 10, 470, rot=-6, shadow=True)
+    place(img, ims[heroes[1]], bx1 - 40, by1 - 10, 470, rot=6, shadow=True)
+if theme == 'korean' and SEAL: seal(img, bx1 - 70, by0 + 70, 104, SEAL)
+saved.append(save(img, '01_cover.jpg'))
+
+# ② 전체 요소: 카드 없이 이미지 + 이름을 쭉 나열 (워터마크)
+img = PAPER_IMG.copy(); frame(img, '02 / 04'); corner_icons(img); d = ImageDraw.Draw(img)
+text(d, (W / 2, 220), f'All {n} Illustrations', 800, 88, INK)
+text(d, (W / 2, 288), title + (f'  ·  {ko_title}' if ko_title else ''), 600, 38, SUB)
+C = 4 if n <= 16 else 5 if n <= 25 else 6 if n <= 42 else 7; R = math.ceil(n / C)
+M2, top, bottom = 130, 350, 170
+cw = (W - M2 * 2) / C; chh = (H - top - bottom) / R; lab = min(82, chh * 0.34); isz = min(cw * 0.86, chh - lab - 10)
+for i in range(n):
+    q, r = i % C, i // C; last = (C - (n - r * C)) * cw / 2 if n - r * C < C else 0
+    cx, cy = M2 + last + q * cw + cw / 2, top + r * chh
+    place(img, ims[i], cx, cy + (chh - lab) / 2, isz); d = ImageDraw.Draw(img)
+    en, ko = nm(i); main = en or ko; s = int(min(28, cw / 9.5))
+    lines = two_lines(main, 700, s, cw - 16) if en else [main]
+    if len(lines) == 1: s = fit_size(main, 700, s, cw - 16, 16)
+    yb = cy + chh - lab + s + 4
+    for ln in lines[:2]: text(d, (cx, yb), ln, 700, s, INK); yb += s * 1.12
+    if en and ko: text(d, (cx, yb + 2), ko, 500, max(16, int(s * 0.74)), MUTE)
+mark(img); d = ImageDraw.Draw(img)
+text(d, (W / 2, H - 100), 'Preview only — downloaded files are clean, without watermark', 600, 32, SUB)
+saved.append(save(img, '02_all_elements.jpg'))
+
+# ③ 무엇이 들어 있나
+img = PAPER_IMG.copy(); frame(img, '03 / 04'); corner_icons(img); d = ImageDraw.Draw(img)
+text(d, (W / 2, 250), 'What You Get', 800, 104, INK)
+text(d, (W / 2, 320), title + (f'  ·  {ko_title}' if ko_title else ''), 600, 40, SUB)
+rowsx = [(f'{n} PNG files', 'one illustration per file, named & numbered'), ('Transparent background', 'place on any color, photo or paper'), ('300 DPI · approx 2000 px', 'sharp for print and digital')]
+if style: rowsx.append((' · '.join(style), 'illustration style'))
+rowsx += [('Instant download', 'ZIP file · no physical item is shipped'), ('Commercial use', 'products, SNS, classroom — see license')]
+rh, rg, ry = 176, 30, 410
+for i, (a, b) in enumerate(rowsx):
+    yy = ry + i * (rh + rg); X, RW = 180, W - 360
+    d.rounded_rectangle((X, yy, X + RW, yy + rh), 30, fill=(255, 253, 249, 235), outline=LINE + (60,), width=2)
+    d.ellipse((X + 62, yy + rh / 2 - 36, X + 134, yy + rh / 2 + 36), fill=ACC)
+    d.line([(X + 82, yy + rh / 2 + 2), (X + 95, yy + rh / 2 + 15), (X + 115, yy + rh / 2 - 11)], fill=(255, 255, 255), width=9, joint='curve')
+    text(d, (X + 170, yy + 76), a, 700, 56, INK, 'l'); text(d, (X + 170, yy + 130), b, 500, 34, SUB, 'l')
+sy = H - 300; picks = (heroes + rest)[:4] if n >= 4 else list(range(n))
+for k, p in enumerate(picks):
+    cx = W * (0.2 + k * 0.2); place(img, ims[p], cx, sy - 30, 290, shadow=True); d = ImageDraw.Draw(img)
+    en, ko = nm(p); text(d, (cx, sy + 160), (en or ko), 700, fit_size(en or ko, 700, 30, 360, 18), INK)
+    if en and ko: text(d, (cx, sy + 196), ko, 500, 24, MUTE)
+saved.append(save(img, '03_what_you_get.jpg'))
+
+# ④ 투명 배경: 체크무늬 / 색 종이 위
+img = PAPER_IMG.copy(); frame(img, '04 / 04'); corner_icons(img); d = ImageDraw.Draw(img)
+text(d, (W / 2, 230), 'Transparent PNG', 800, 92, INK)
+text(d, (W / 2, 300), '투명 배경 — 어떤 색·사진 위에도 바로', 600, 40, SUB)
+M, top = 150, 380; hh = (H - top - 260) / 2
+chk = Image.new('RGBA', (int(W - M * 2), int(hh)), (255, 255, 255, 255)); cd = ImageDraw.Draw(chk)
+for yy in range(0, chk.height, 44):
+    for xx in range(0, chk.width, 44):
+        if (xx // 44 + yy // 44) % 2: cd.rectangle((xx, yy, xx + 43, yy + 43), fill=(230, 226, 220, 255))
+mask = Image.new('L', chk.size, 0); ImageDraw.Draw(mask).rounded_rectangle((0, 0, chk.width - 1, chk.height - 1), 36, fill=255)
+img.paste(chk, (M, top), mask)
+colbg = TH.get('colbg') or {'korean': (196, 214, 200), 'winter': (196, 214, 236), 'food': (240, 210, 186)}.get(theme, (233, 201, 178))
+img.paste(Image.new('RGBA', chk.size, colbg + (255,)), (M, int(top + hh + 40)), mask); d = ImageDraw.Draw(img)
+tp = (heroes + rest)[:3]
+for k, p in enumerate(tp):
+    cx = M + (W - M * 2) * (0.18 + k * 0.32)
+    for base in (top, top + hh + 40): place(img, ims[p], cx, base + hh / 2 - 30, hh * 0.62)
+    d = ImageDraw.Draw(img); en, ko = nm(p)
+    text(d, (cx, top + hh - 40), en or ko, 700, 30, INK); text(d, (cx, top + hh * 2), en or ko, 700, 30, INK)
+text(d, (W / 2, H - 130), 'on white  /  on color', 600, 32, SUB)
+saved.append(save(img, '04_transparent.jpg'))
+print(json.dumps({'files': saved, 'folder': out_dir, 'count': n, 'theme': theme, 'concept': CONCEPT, 'bg': 'image' if BG is not None else ('motif' if (CONCEPT != 'theme' or theme == 'clean') else 'paper'), 'palette': ['#%02X%02X%02X' % c for c in (ACC, ACC2, TH['paper'])]}, ensure_ascii=False))

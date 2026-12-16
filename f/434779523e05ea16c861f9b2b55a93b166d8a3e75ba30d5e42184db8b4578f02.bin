@@ -1,0 +1,12 @@
+// 화면이 창을 다룰 수 있게 최소한만 내준다
+const { contextBridge, ipcRenderer } = require('electron');
+const win = what => () => ipcRenderer.send('sm-win', what);
+contextBridge.exposeInMainWorld('smShell', {
+  min: win('min'), max: win('max'), close: win('close'), quit: win('quit'), relaunch: win('relaunch'),   // relaunch: 새 버전으로 다시 시작
+  openNote: win('show'), pocket: win('pocket'),                       // 큰 노트 ↔ 포켓 노트
+  bounds: () => ipcRenderer.invoke('sm-bounds'),
+  setBounds: (b, from) => ipcRenderer.send('sm-setbounds', { x: +b.x, y: +b.y, width: +b.width, height: +b.height }, String(from || '')),
+  status: () => ipcRenderer.invoke('sm-status'),
+  pickFolder: start => ipcRenderer.invoke('sm-pick', String(start || '')),              // 윈도우의 폴더 고르기 창
+  make: text => ipcRenderer.invoke('sm-make', String(text || '').slice(0, 600)),
+});

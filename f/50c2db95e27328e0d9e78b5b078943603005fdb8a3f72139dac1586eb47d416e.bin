@@ -1,0 +1,89 @@
+/* 저장된 PNG → 팔레트 고정 SVG (작업실 traceEl과 같은 규칙) — 서버에서 바로 변환해서 큰 그림을 주고받지 않음
+   정해진 색으로만 칠함 · 자잘한 점 정리 · 배경 투명 · 딱 맞게 크롭 · (대칭) 왼쪽 반 거울 복사 · 150KB 넘으면 단순하게 다시 */
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const require = createRequire(import.meta.url);
+const IT = require('./imagetracer.cjs');
+const HERE = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const HEX = /^#[0-9A-Fa-f]{6}$/;
+const hexRgb = h => [parseInt(h.slice(1, 3), 16), parseInt(h.slice(3, 5), 16), parseInt(h.slice(5, 7), 16)];
+
+function prep(PY, src, T, sym) {
+  const out = path.join(os.tmpdir(), `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.raw`);
+  return new Promise((res, rej) => {
+    const ch = spawn(PY, [path.join(HERE, 'trace_prep.py'), src, out, String(T), sym ? '1' : '0'], { windowsHide: true });
+    let o = '', e = ''; ch.stdout.on('data', d => { o += d; }); ch.stderr.on('data', d => { e += d; });
+    ch.on('error', rej);
+    ch.on('close', code => {
+      if (code !== 0 || !fs.existsSync(out)) return rej(new Error(/EMPTY/.test(o) ? '그림이 비어 있어요.' : ('SVG 준비 실패: ' + e.slice(0, 160))));
+      const [w, h] = o.trim().split(/\s+/).map(Number); const raw = fs.readFileSync(out); try { fs.rmSync(out, { force: true }); } catch { }
+      res({ w, h, raw });
+    });
+  });
+}
+
+/* 1순위: vtracer(매끄러운 곡선) — SVG + 같은 모양으로 다듬은 매끄러운 PNG(원본 PNG 자리에 저장). 실패하면 아래 imagetracer로 */
+function traceVt(PY, src, dst, opt) {
+  return new Promise((res, rej) => {
+    const o = { palette: opt.palette || [], maxColors: opt.maxColors || 0, grad: !!opt.grad, sym: !!opt.sym, whiteFill: !!opt.whiteFill, png: opt.smoothPng === false ? '' : src };
+    const ch = spawn(PY, [path.join(HERE, 'trace_vt.py'), src, dst, JSON.stringify(o)], { windowsHide: true });
+    let out = '', err = ''; ch.stdout.on('data', d => { out += d; }); ch.stderr.on('data', d => { err += d; });
+    ch.on('error', rej);
+    ch.on('close', code => { try { const j = JSON.parse(out.trim().split(/\r?\n/).pop()); if (code === 0 && j.bytes) return res({ svgFile: dst, bytes: j.bytes, colors: j.colors, smooth: true }); } catch { } rej(new Error('vtracer 실패: ' + err.slice(0, 160))); });
+  });
+}
+/* 2026-12-15 벡터 엔진 v2 (vectorize.py): 색을 그림에서 읽어 선·면을 나눈 말끔한 SVG. engine:'v2'일 때만. 원본 PNG는 건드리지 않음 */
+function traceV2(PY, src, dst, opt) {
+  return new Promise((res, rej) => {
+    const o = { detail: opt.detail || 'normal' }; for (const k of ['maxBytes', 'maxColors', 'palette', 'dropBg', 'tol', 'lines']) if (opt[k] != null) o[k] = opt[k];
+    const ch = spawn(PY, [path.join(HERE, 'vectorize.py'), src, dst, JSON.stringify(o)], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8' } });
+    let out = '', err = ''; ch.stdout.on('data', d => { out += d; }); ch.stderr.on('data', d => { err += d; });
+    ch.on('error', rej);
+    ch.on('close', () => { try { const j = JSON.parse(out.trim().split(/\r?\n/).pop()); if (j.bytes) return res({ svgFile: dst, bytes: j.bytes, colors: j.colors, nodes: j.nodes, palette: j.palette, engine: j.engine, smooth: true }); if (j.error) return rej(new Error(String(j.error).slice(0, 160))); } catch { } rej(new Error('SVG 변환 실패: ' + (err || out).slice(-160))); });
+  });
+}
+export async function traceFile(PY, src, dst, opt = {}) {
+  if (opt.engine === 'v2') return traceV2(opt.PY || PY, src, dst, opt);
+  try { return await traceVt(opt.PY || PY, src, dst, opt); } catch (e) { /* 아래 기존 방식 */ }
+  return traceFileIT(PY, src, dst, opt);
+}
+async function traceFileIT(PY, src, dst, opt = {}) {
+  let pal = (opt.palette || []).filter(h => HEX.test(h)).slice(0, opt.maxColors || 5).map(h => h.toUpperCase()); if (!pal.length) pal = ['#5A32FA'];
+  const grad = !!opt.grad, sym = !!opt.sym; if (grad) pal = pal.slice(0, 2);
+  const drawPal = grad ? [pal[0]] : pal, allow = [...drawPal.map(hexRgb), [255, 255, 255]], WI = allow.length - 1, isW = k => allow[k][0] > 240 && allow[k][1] > 240 && allow[k][2] > 240;
+  const nearestNonWhite = (r, g, b) => { let bi = 0, bd = 1e9; for (let j = 0; j < WI; j++) { const a = allow[j], dd = (a[0] - r) ** 2 * .3 + (a[1] - g) ** 2 * .59 + (a[2] - b) ** 2 * .11; if (dd < bd) { bd = dd; bi = j; } } return bi; };
+  let best = null;
+  for (const [T, det] of [[900, { ltres: 1, qtres: 1, pathomit: 16 }], [720, { ltres: 1.5, qtres: 1.5, pathomit: 24 }], [560, { ltres: 2, qtres: 2, pathomit: 36 }], [420, { ltres: 3, qtres: 3, pathomit: 52 }]]) {
+    const { w, h, raw } = await prep(opt.PY || PY, src, T, sym), N = w * h;
+    const p = new Uint8ClampedArray(N * 4), L = new Uint8Array(N);
+    const all = grad ? [...pal.map(hexRgb), [255, 255, 255]] : allow;
+    for (let i = 0; i < N; i++) {
+      const r = raw[i * 3], g = raw[i * 3 + 1], bb = raw[i * 3 + 2]; let bi = 0, bd = 1e9;
+      for (let j = 0; j < all.length; j++) { const a = all[j], dd = (a[0] - r) ** 2 * .3 + (a[1] - g) ** 2 * .59 + (a[2] - bb) ** 2 * .11; if (dd < bd) { bd = dd; bi = j; } }
+      /* 흰색(비울 곳)은 색 거리 말고 밝기로 먼저 판단 → 그림이 다른 색으로 그려져도 모양이 흰색으로 빠지지 않음 */
+      const nearW = Math.min(r, g, bb) > 222 && Math.max(r, g, bb) - Math.min(r, g, bb) < 28;
+      L[i] = nearW ? WI : grad ? 0 : (bi === all.length - 1 ? nearestNonWhite(r, g, bb) : bi);
+    }
+    for (let pass = 0; pass < 2; pass++) { const o = L.slice(), cnt = new Uint8Array(allow.length); for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) { const i = y * w + x; cnt.fill(0); for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (dx || dy) cnt[o[i + dy * w + dx]]++; if (cnt[o[i]] <= 1) { let m = 0; for (let j = 1; j < cnt.length; j++) if (cnt[j] > cnt[m]) m = j; if (cnt[m] >= 4) L[i] = m; } } }
+    if (sym) { for (let y = 0; y < h; y++) for (let x = 0; x < (w >> 1); x++) L[y * w + (w - 1 - x)] = L[y * w + x]; }
+    const T2 = new Uint8Array(N), st = []; for (let x = 0; x < w; x++) st.push(x, (h - 1) * w + x); for (let y = 0; y < h; y++) st.push(y * w, y * w + w - 1);
+    while (st.length) { const i = st.pop(); if (T2[i]) continue; if (!isW(L[i])) continue; T2[i] = 1; const xx = i % w, yy = (i / w) | 0; if (xx > 0) st.push(i - 1); if (xx < w - 1) st.push(i + 1); if (yy > 0) st.push(i - w); if (yy < h - 1) st.push(i + w); }
+    const used = new Set();
+    for (let i = 0; i < N; i++) { const tr = T2[i] || L[i] === WI; if (tr) { p[i * 4 + 3] = 0; } else { const a = allow[L[i]]; p[i * 4] = a[0]; p[i * 4 + 1] = a[1]; p[i * 4 + 2] = a[2]; p[i * 4 + 3] = 255; used.add(L[i]); } }
+    const tpal = [...allow.slice(0, WI).map(a => ({ r: a[0], g: a[1], b: a[2], a: 255 })), { r: 0, g: 0, b: 0, a: 0 }];
+    let svg = IT.imagedataToSVG({ width: w, height: h, data: p }, { pal: tpal, colorquantcycles: 1, ...det, blurradius: 0, roundcoords: 1, viewbox: true, strokewidth: 1, linefilter: true, desc: false });
+    const snap = (r, g, b) => { let bi = 0, bd = 1e9; drawPal.forEach((hx, j) => { const a = hexRgb(hx), dd = (a[0] - r) ** 2 + (a[1] - g) ** 2 + (a[2] - b) ** 2; if (dd < bd) { bd = dd; bi = j; } }); return drawPal[bi]; };
+    svg = svg.replace(/<path[^>]*opacity="0"[^>]*\/>/g, '').replace(/ desc="[^"]*"/g, '').replace(/ opacity="1"/g, '').replace(/ \/>/g, '/>')
+      .replace(/(fill|stroke)="rgb\((\d+),(\d+),(\d+)\)"/g, (m, a, r, g, b) => `${a}="${grad ? 'url(#wg)' : snap(+r, +g, +b)}"`);
+    const S2 = 2000 / Math.max(w, h);
+    svg = svg.replace(/<svg [^>]*>/, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${Math.round(w * S2)}" height="${Math.round(h * S2)}">` + (grad ? `<defs><linearGradient id="wg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="${w}" y2="${h}"><stop offset="0" stop-color="${pal[0]}"/><stop offset="1" stop-color="${pal[1] || pal[0]}"/></linearGradient></defs>` : ''));
+    const bytes = Buffer.byteLength(svg), cand = { svg, bytes, colors: grad ? pal.length : used.size };
+    if (!best || bytes < best.bytes) best = cand;
+    if (bytes <= 150 * 1024) { best = cand; break; }
+  }
+  const tmp = dst + '.part'; fs.writeFileSync(tmp, best.svg); fs.rmSync(dst, { force: true }); fs.renameSync(tmp, dst);
+  return { svgFile: dst, bytes: best.bytes, colors: best.colors };
+}

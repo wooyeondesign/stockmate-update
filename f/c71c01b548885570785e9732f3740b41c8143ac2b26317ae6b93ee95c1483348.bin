@@ -1,0 +1,193 @@
+# PNG -> 매끄러운 SVG (vtracer spline). 색은 정해진 팔레트로만, 흰색(비울 곳)은 투명.
+# usage: trace_vt.py <src.png> <dst.svg> <json opts: {"palette":[..],"grad":bool,"sym":bool}>
+#   prints JSON {"bytes":..,"colors":..}
+import sys, json, os, re, tempfile
+
+# 2026-12-15 벡터 엔진 v2로 넘기기: opts.engine == "v2" 이거나 palette에 "auto"(또는 "auto:simple|normal|rich[:KB]")가 있으면
+# 색을 그림에서 읽어 선·면을 나눈 말끔한 SVG를 만든다 (vectorize.py). 이때는 원본 PNG를 건드리지 않는다(opts.png 무시).
+# 서버(.mjs)를 다시 켜지 않아도 예전 trace_svg 호출로 새 엔진을 쓸 수 있게 여기서 갈라 준다.
+def _dbg(msg):
+    if not os.environ.get('VEC2_DEBUG'): return
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vec2_debug.txt'), 'a', encoding='utf-8') as f: f.write(msg + '\n')
+    except Exception: pass
+def _v2():
+    _dbg('argv=' + repr(sys.argv) + ' py=' + sys.version.split()[0] + ' exists=' + str(os.path.exists(sys.argv[1]) if len(sys.argv) > 1 else None) + ' size=' + str(os.path.getsize(sys.argv[1]) if len(sys.argv) > 1 and os.path.exists(sys.argv[1]) else None))
+    try: o = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    except Exception as e: _dbg('json fail ' + str(e)); return
+    auto = [str(h) for h in (o.get('palette') or []) if str(h).lower().startswith('auto')]
+    if o.get('engine') != 'v2' and not auto: return
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import vectorize as V
+        q = {'detail': o.get('detail') or 'normal'}
+        if auto:
+            p = auto[0].split(':')
+            if len(p) > 1 and p[1] in ('simple', 'normal', 'rich'): q['detail'] = p[1]
+            if len(p) > 2 and p[2].isdigit(): q['maxBytes'] = int(p[2]) * 1024
+        for k in ('maxBytes', 'dropBg', 'tol', 'lines'):
+            if o.get(k) is not None: q[k] = o[k]
+        pal = [h for h in (o.get('palette') or []) if re.match(r'^#[0-9A-Fa-f]{6}$', str(h))]
+        if pal: q['palette'] = pal
+        svg, meta = V.run(sys.argv[1], q)
+        if svg is None: print(json.dumps({'error': meta.get('error', 'empty')})); sys.exit(2)
+        dst = sys.argv[2]; tmp = dst + '.part'
+        with open(tmp, 'w', encoding='utf-8') as f: f.write(svg)
+        if os.path.exists(dst): os.remove(dst)
+        os.replace(tmp, dst)
+        print(json.dumps({'bytes': meta['bytes'], 'colors': meta['colors'], 'nodes': meta['nodes'], 'engine': meta['engine'], 'palette': meta['palette'], 'sec': meta['sec']}))
+        sys.exit(0)
+    except SystemExit: raise
+    except Exception as e:
+        try:
+            import traceback
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vec2_last_error.txt'), 'w', encoding='utf-8') as f:
+                f.write(repr(sys.argv) + '\n' + sys.version + '\n' + traceback.format_exc())
+        except Exception: pass
+        sys.stderr.write('vec2 fail: ' + str(e)[:300]); print(json.dumps({'error': str(e)[:200]})); sys.exit(3)
+_v2()
+
+from PIL import Image, ImageFilter, ImageChops
+import vtracer
+
+src, dst, opt = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+HEXR = re.compile(r'^#[0-9A-Fa-f]{6}$')
+pal = [h.upper() for h in (opt.get('palette') or []) if HEXR.match(str(h))][: (opt.get('maxColors') or 5)] or ['#5A32FA']
+grad, sym = bool(opt.get('grad')), bool(opt.get('sym'))
+if grad: pal = pal[:2]
+rgb = lambda h: tuple(int(h[i:i + 2], 16) for i in (1, 3, 5))
+
+im = Image.open(src).convert('RGBA')
+bg = Image.new('RGBA', im.size, (255, 255, 255, 255)); bg.alpha_composite(im); rgbim = bg.convert('RGB')
+W, H = rgbim.size
+px = rgbim.load()
+# 흰색(비울 곳) = 밝고 채도 낮은 픽셀
+shape = Image.new('L', (W, H), 0); sp = shape.load()
+for y in range(H):
+    for x in range(W):
+        r, g, b = px[x, y]
+        if not (min(r, g, b) > 222 and max(r, g, b) - min(r, g, b) < 28): sp[x, y] = 255
+if opt.get('whiteFill'):  # 안쪽 흰 면(피부·옷)을 채움으로: 가장자리에 이어진 흰색만 배경
+    from PIL import ImageDraw
+    lt = Image.new('L', (W, H), 0); lp = lt.load()
+    for y in range(H):
+        for x in range(W):
+            r, g, b = px[x, y]
+            if min(r, g, b) > 170 and max(r, g, b) - min(r, g, b) < 45: lp[x, y] = 255  # 연한 회색까지 배경 후보 (선 가장자리 번짐)
+    wm = Image.new('L', (W + 2, H + 2), 0); wm.paste(lt, (1, 1)); wm.putpixel((0, 0), 255)
+    for x in range(W + 2): wm.putpixel((x, 0), 255); wm.putpixel((x, H + 1), 255)
+    for y in range(H + 2): wm.putpixel((0, y), 255); wm.putpixel((W + 1, y), 255)
+    ImageDraw.floodfill(wm, (0, 0), 128)
+    shape = wm.crop((1, 1, W + 1, H + 1)).point(lambda v: 0 if v == 128 else 255)
+box = shape.getbbox()
+if not box: print(json.dumps({'error': 'empty'})); sys.exit(2)
+x0, y0, x1, y1 = max(0, box[0] - 4), max(0, box[1] - 4), min(W, box[2] + 4), min(H, box[3] + 4)
+if sym:
+    cx = (x0 + x1) / 2; hw = max(cx - x0, x1 - cx); x0, x1 = max(0, round(cx - hw)), min(W, round(cx + hw))
+rgbim, shape = rgbim.crop((x0, y0, x1, y1)), shape.crop((x0, y0, x1, y1))
+if sym:  # 왼쪽 반을 거울로 복사 → 완벽한 좌우 대칭
+    w = rgbim.size[0]; half = w // 2
+    for img in (rgbim, shape):
+        L = img.crop((0, 0, half, img.size[1])); img.paste(L.transpose(Image.FLIP_LEFT_RIGHT), (w - half, 0))
+
+def layer_masks(T):
+    k = T / max(rgbim.size); size = (max(8, round(rgbim.size[0] * k)), max(8, round(rgbim.size[1] * k)))
+    sh = shape.resize(size, Image.LANCZOS)
+    if grad:
+        return size, [(None, sh)]
+    q = rgbim.resize(size, Image.LANCZOS); qp = q.load(); cols = [rgb(h) for h in pal]
+    idx = [Image.new('L', size, 0) for _ in pal]; ip = [m.load() for m in idx]; shp = sh.load()
+    for y in range(size[1]):
+        for x in range(size[0]):
+            if shp[x, y] < 128: continue
+            r, g, b = qp[x, y]; cand = range(len(cols))
+            if max(r, g, b) - min(r, g, b) < 55:
+                lowc = [j for j in cand if max(cols[j]) - min(cols[j]) < 90]
+                if lowc: cand = lowc
+            bi = min(cand, key=lambda j: (cols[j][0] - r) ** 2 * .3 + (cols[j][1] - g) ** 2 * .59 + (cols[j][2] - b) ** 2 * .11)
+            ip[bi][x, y] = 255
+    if opt.get('whiteFill'):  # 흰 면은 바깥 윤곽보다 살짝 안쪽까지만 (바깥 흰 테 방지)
+        inner = sh.point(lambda v: 255 if v >= 128 else 0).filter(ImageFilter.MinFilter(7))
+        for j in range(len(pal)):
+            if pal[j].upper() == '#FFFFFF': idx[j] = ImageChops.multiply(idx[j], inner)
+    out = [(pal[j], idx[j]) for j in range(len(pal)) if idx[j].getbbox()]
+    out.sort(key=lambda t: -sum(1 for v in t[1].getdata() if v))  # 큰 면을 아래에
+    return size, out
+
+def trace(mask, smooth, speckle):
+    m = mask.filter(ImageFilter.GaussianBlur(smooth)).point(lambda v: 0 if v > 127 else 255).convert('RGB')  # 모양=검정
+    fd, tin = tempfile.mkstemp(suffix='.png'); os.close(fd); tout = tin[:-4] + '.svg'
+    m.save(tin)
+    vtracer.convert_image_to_svg_py(tin, tout, colormode='binary', mode='spline', filter_speckle=speckle, corner_threshold=70, length_threshold=5.0, splice_threshold=45, path_precision=1)
+    s = open(tout, encoding='utf-8').read(); os.remove(tin); os.remove(tout)
+    return [bake(x) for x in re.findall(r'<path[^>]*/>', s)]
+
+def merge_paths(paths):
+    """같은 fill의 path들을 d만 이어 붙여 하나로 (모양은 그대로, 개수 = 색 수)"""
+    groups = {}
+    for p in paths:
+        f = (re.search(r'fill="([^"]*)"', p) or [None, '#000'])[1]
+        d = (re.search(r' d="([^"]*)"', p) or [None, ''])[1]
+        if d: groups.setdefault(f, []).append(d.strip())
+    return [f'<path d="{" ".join(ds)}" fill="{f}"/>' for f, ds in groups.items()]
+
+NUM = re.compile(r'-?\d+(?:\.\d+)?(?:e-?\d+)?')
+def bake(path):
+    """translate(x,y)를 좌표에 직접 더해서 없앰 → 그라데이션이 그림 전체 기준으로 똑같이 걸림"""
+    m = re.search(r'transform="translate\(([-\d.e]+)[ ,]+([-\d.e]+)\)"', path)
+    if not m: return path
+    tx, ty = float(m.group(1)), float(m.group(2))
+    d = re.search(r'd="([^"]*)"', path).group(1)
+    out, i = [], 0
+    for tok in re.findall(r'[A-Za-z]|-?\d+(?:\.\d+)?(?:e-?\d+)?', d):
+        if tok.isalpha(): out.append(tok); continue
+        v = float(tok) + (tx if i % 2 == 0 else ty); i += 1
+        out.append(('%.1f' % v).rstrip('0').rstrip('.'))
+    path = path.replace(m.group(0), '').replace(f'd="{d}"', 'd="' + ' '.join(out) + '"')
+    return path
+
+best = None
+for T, smooth, speckle in [(1100, 1.6, 10), (900, 1.8, 12), (700, 2.0, 14)]:
+    size, layers = layer_masks(T)
+    body = []
+    for col, mask in layers:
+        if col is not None and len(layers) > 1: mask = mask.filter(ImageFilter.MaxFilter(3))  # 색 사이 이음새(틈) 막기
+        fill = 'url(#wg)' if grad else col
+        body += [re.sub(r'fill="[^"]*"', f'fill="{fill}"', p) for p in trace(mask, smooth, speckle)]
+    w, h = size; S2 = 2000 / max(w, h)
+    defs = f'<defs><linearGradient id="wg" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="{w}" y2="{h}"><stop offset="0" stop-color="{pal[0]}"/><stop offset="1" stop-color="{pal[1] if len(pal) > 1 else pal[0]}"/></linearGradient></defs>' if grad else ''
+    body = merge_paths(body)  # 미리캔버스: SVG 안 모양(path)은 30개 이하 → 같은 색끼리 하나로 합침
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{round(w * S2)}" height="{round(h * S2)}">{defs}{"".join(body)}</svg>'
+    n = len(svg.encode('utf-8'))
+    if best is None or n < best[1]: best = (svg, n)
+    if n <= 150 * 1024: best = (svg, n); break
+# 매끄러운 PNG: 같은 모양을 4배로 키워 테두리를 다듬은 뒤 줄여서(안티앨리어싱) 2048px로 — SVG와 같은 매끄러움
+if opt.get('png'):
+    OUT = 2048; k = OUT / max(rgbim.size); fw, fh = max(1, round(rgbim.size[0] * k)), max(1, round(rgbim.size[1] * k))
+    big = (fw * 3, fh * 3)
+    def smooth_alpha(mask):
+        m = mask.resize(big, Image.LANCZOS).filter(ImageFilter.GaussianBlur(4.5)).point(lambda v: 255 if v > 127 else 0)
+        return m.resize((fw, fh), Image.LANCZOS)
+    canvas = Image.new('RGBA', (fw, fh), (0, 0, 0, 0))
+    if grad:
+        g = Image.linear_gradient('L').resize((fw + fh, fw + fh)).rotate(-45, expand=True)
+        cw, ch = g.size; g = g.crop(((cw - fw) // 2, (ch - fh) // 2, (cw - fw) // 2 + fw, (ch - fh) // 2 + fh))
+        a0, a1 = rgb(pal[0]), rgb(pal[1] if len(pal) > 1 else pal[0])
+        col = Image.merge('RGB', [g.point(lambda v, i=i: round(a0[i] + (a1[i] - a0[i]) * v / 255)) for i in range(3)]).convert('RGBA')
+        col.putalpha(smooth_alpha(shape)); canvas = col
+    else:
+        _, layers = layer_masks(1400)
+        for colr, mask in layers:
+            lay = Image.new('RGBA', (fw, fh), rgb(colr) + (255,))
+            mm = mask.filter(ImageFilter.MaxFilter(3)) if len(layers) > 1 else mask
+            lay.putalpha(smooth_alpha(mm)); canvas.alpha_composite(lay)
+    if min(fw, fh) < 1500:
+        k2 = 1500 / min(fw, fh); canvas = canvas.resize((round(fw * k2), round(fh * k2)), Image.LANCZOS)
+    tp = opt['png'] + '.part'; canvas.save(tp, 'PNG', dpi=(120, 120), optimize=True)
+    if os.path.exists(opt['png']): os.remove(opt['png'])
+    os.replace(tp, opt['png'])
+tmp = dst + '.part'
+open(tmp, 'w', encoding='utf-8').write(best[0])
+if os.path.exists(dst): os.remove(dst)
+os.replace(tmp, dst)
+print(json.dumps({'bytes': best[1], 'colors': len(pal) if grad else len([1 for c, _ in layer_masks(300)[1]])}))

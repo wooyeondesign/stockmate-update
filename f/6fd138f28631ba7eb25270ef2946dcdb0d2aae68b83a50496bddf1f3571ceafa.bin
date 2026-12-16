@@ -1,0 +1,265 @@
+"""Codex가 만든 그림을 미캔 업로드용으로 정리: 가장자리에서 이어진 흰(단색) 배경만 투명하게 + 2048px로 키워 PNG 저장.
+사용: python process_png.py <원본> <저장 경로> [크기]"""
+import sys
+from collections import deque
+from PIL import Image
+
+src, dst = sys.argv[1], sys.argv[2]
+size = int(sys.argv[3]) if len(sys.argv) > 3 else 2048
+# 그대로 저장(2026-12-16, Stock Mate 실사·완성 일러스트·배경): 배경을 지우지 않는다. 사진은 JPG(품질 95), 나머지는 PNG. 긴 변이 size보다 작으면 그만큼 키운다.
+if len(sys.argv) > 4 and sys.argv[4].startswith("plain"):
+    jpg = sys.argv[4].endswith("jpg")
+    im = Image.open(src)
+    im = im.convert("RGB") if jpg or im.mode not in ("RGB", "RGBA") else im
+    W, H = im.size
+    # 스톡 규격(2026-12-16): 긴 변 size 이상 + 4MP 이상(Adobe Stock·Canva 최소, 미리캔버스 사진·배경은 2500px). 한 번에 1.45배 이하로 나눠 키운다.
+    k = max(1.0, size / max(W, H), (4.1e6 / (W * H)) ** 0.5 if size >= 2500 else 1.0)
+    k = min(k, 9800 / max(W, H))
+    if k > 1.001:
+        TW, TH = max(1, round(W * k)), max(1, round(H * k))
+        while im.size[0] < TW:
+            step = min(1.45, TW / im.size[0])
+            nw = TW if step < 1.45 else round(im.size[0] * step)
+            im = im.resize((nw, TH if nw == TW else max(1, round(nw * H / W))), Image.LANCZOS)
+        # 선명화는 하지 않는다(2026-12-16 "모든 실사도 열화 없어야"): 약한 선명화도 가장자리에 넘침(헤일로)을 만든다. 실제 사진으로 재어 보니 넘침이 3 → 6으로 늘었다.
+    if jpg:
+        im.save(dst, "JPEG", quality=98, subsampling=0, dpi=(300, 300), optimize=True)   # 색 줄임 없음(4:4:4), 품질 98: 다시 열어도 원본과 50dB쯤으로 같다
+    else:
+        im.save(dst, "PNG", dpi=(300, 300), optimize=True)
+    print(dst)
+    sys.exit(0)
+im = Image.open(src).convert("RGBA")
+W, H = im.size
+px = im.load()
+corners = [px[0, 0], px[W - 1, 0], px[0, H - 1], px[W - 1, H - 1]]
+already = all(c[3] < 20 for c in corners)  # 이미 배경이 투명한 그림(다시 정리할 때) → 흰색 기준으로 안쪽 구멍만 처리
+# 배경 키 색 (2026-11-09): 흰색으로 채우는 시리즈는 Codex가 배경을 마젠타 #FF00FF로 그림 → 배경과 모든 빈틈(그네 안, 팔과 몸 사이)을 한 번에 투명하게.
+#   흰 피부·옷은 그대로. 예전 '빈틈만 초록' 방식(#00FF00)도 같이 지움. 팔레트의 일반 초록·분홍은 건드리지 않음(아주 진한 키 색만)
+keyed = 0
+for y0 in range(H):
+    for x0 in range(W):
+        c0 = px[x0, y0]
+        if c0[3] == 0:
+            continue
+        r0, g0, b0 = c0[0], c0[1], c0[2]
+        if (r0 > 170 and b0 > 170 and g0 < 110 and min(r0, b0) - g0 > 100) or (g0 > 200 and r0 < 100 and b0 < 100):
+            px[x0, y0] = (r0, g0, b0, 0)
+            keyed += 1
+keyed = keyed > W * H * 0.01
+# Codex가 투명 PNG로 줄 때 처리 (2026-11-07): 면의 알파가 252~254로 얼룩져 어두운 화면에서 얼룩덜룩하고, 흰 면까지 투명하게 지워지는 문제
+mode0 = sys.argv[4] if len(sys.argv) > 4 else "auto"
+if already:
+    for y0 in range(H):
+        for x0 in range(W):
+            c0 = px[x0, y0]
+            if 200 <= c0[3] < 255:
+                px[x0, y0] = (c0[0], c0[1], c0[2], 255)
+    if mode0 == "fill" and not keyed:  # 흰색 채움 시리즈: 바깥과 이어지지 않은 투명 구멍은 지워진 흰 면이므로 흰색으로 복원
+        out0 = bytearray(W * H)
+        st0 = [(x0, 0) for x0 in range(W)] + [(x0, H - 1) for x0 in range(W)] + [(0, y0) for y0 in range(H)] + [(W - 1, y0) for y0 in range(H)]
+        while st0:
+            x0, y0 = st0.pop()
+            i0 = y0 * W + x0
+            if out0[i0] or px[x0, y0][3] >= 128:
+                continue
+            out0[i0] = 1
+            if x0 > 0: st0.append((x0 - 1, y0))
+            if x0 < W - 1: st0.append((x0 + 1, y0))
+            if y0 > 0: st0.append((x0, y0 - 1))
+            if y0 < H - 1: st0.append((x0, y0 + 1))
+        for y0 in range(H):
+            for x0 in range(W):
+                c0 = px[x0, y0]
+                if c0[3] < 255 and not out0[y0 * W + x0]:
+                    k0 = c0[3] / 255
+                    px[x0, y0] = (round(c0[0] * k0 + 255 * (1 - k0)), round(c0[1] * k0 + 255 * (1 - k0)), round(c0[2] * k0 + 255 * (1 - k0)), 255)
+bg = [255, 255, 255] if already else [sum(c[k] for c in corners) / 4 for k in range(3)]
+if True:
+    if already or all(max(abs(c[k] - bg[k]) for k in range(3)) <= 30 for c in corners):
+        T = 26
+        dist = lambda c: max(abs(c[0] - bg[0]), abs(c[1] - bg[1]), abs(c[2] - bg[2]))
+        seen = bytearray(W * H)
+        q = deque()
+        for x in range(W):
+            q.append((x, 0)); q.append((x, H - 1))
+        for y in range(H):
+            q.append((0, y)); q.append((W - 1, y))
+        if already:
+            q.clear()
+            for i in range(W * H):
+                if px[i % W, i // W][3] == 0:
+                    seen[i] = 1
+        while q:
+            x, y = q.pop()
+            i = y * W + x
+            if seen[i]:
+                continue
+            seen[i] = 1
+            c = px[x, y]
+            if dist(c) > T:
+                continue
+            px[x, y] = (c[0], c[1], c[2], 0)
+            if x > 0: q.append((x - 1, y))
+            if x < W - 1: q.append((x + 1, y))
+            if y > 0: q.append((x, y - 1))
+            if y < H - 1: q.append((x, y + 1))
+        # 안쪽 흰 부분: 그림 속 구멍·틈(배경과 같은 순백)은 투명, 일부러 칠한 흰색(크림·연회색)은 그대로.
+        #   holes 모드(SVG·실루엣 시리즈) = 안쪽 흰 부분 전부 투명
+        mode = sys.argv[4] if len(sys.argv) > 4 else "auto"
+        minA = W * H * 0.0002
+        seen2 = bytearray(W * H)
+        for sy in range(H):
+            for sx in range(W):
+                i0 = sy * W + sx
+                if seen2[i0] or seen[i0]:
+                    continue
+                c0 = px[sx, sy]
+                if c0[3] == 0 or dist(c0) > T:
+                    continue
+                reg = []; dsum = 0; q2 = [(sx, sy)]; seen2[i0] = 1
+                ringN = 0; ringLight = 0  # 이 흰 면을 둘러싼 테두리 색
+                while q2:
+                    x, y = q2.pop(); c = px[x, y]; reg.append((x, y)); dsum += dist(c)
+                    for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)):
+                        if 0 <= nx < W and 0 <= ny < H:
+                            j = ny * W + nx
+                            if not seen2[j] and not seen[j]:
+                                cc = px[nx, ny]
+                                if cc[3] > 0 and dist(cc) <= T:
+                                    seen2[j] = 1; q2.append((nx, ny))
+                                elif cc[3] > 0:
+                                    ringN += 1; ringLight += min(cc[0], cc[1], cc[2]) > 170
+                pure = dsum / len(reg) <= 8
+                # 연한 색(자개·펄 광택, 파스텔)에 둘러싸인 흰 면 = 반짝임 하이라이트 → 구멍 아님 (2026-11-01 자개 시리즈 빈틈 버그)
+                shine = ringN > 0 and ringLight / ringN > 0.6
+                if mode != "fill" and (mode == "holes" or (pure and len(reg) >= minA and not shine)):  # fill 모드: 안쪽 흰 면(피부·옷) 유지
+                    for x, y in reg:
+                        c = px[x, y]; px[x, y] = (c[0], c[1], c[2], 0)
+        # 가장자리 반투명 처리 + 흰 테 빼기
+        for y in range(H):
+            for x in range(W):
+                c = px[x, y]
+                if c[3] == 0:
+                    continue
+                nb = (x > 0 and px[x - 1, y][3] == 0) or (x < W - 1 and px[x + 1, y][3] == 0) or (y > 0 and px[x, y - 1][3] == 0) or (y < H - 1 and px[x, y + 1][3] == 0)
+                d = dist(c)
+                if nb and d < T * 2.2:
+                    a = min(1.0, (d - T) / (T * 1.2) + 0.35)
+                    rgb = [max(0, min(255, round((c[k] - bg[k] * (1 - a)) / a))) for k in range(3)]
+                    px[x, y] = (rgb[0], rgb[1], rgb[2], round(255 * a))
+# 흰 배경에서 지운 선 그림의 바깥 테두리: 선과 배경이 섞인 밝은 픽셀(어두운 화면에서 흰 점·흰 테로 보임)을 선 색의 반투명으로 바꿈 (2026-11-07)
+if len(sys.argv) > 4 and sys.argv[4] == "fill" and not already and not keyed:
+    for _pass in range(3):
+        edge = []
+        for y in range(1, H - 1):
+            for x in range(1, W - 1):
+                c = px[x, y]
+                if c[3] == 0 or min(c[:3]) < 75:
+                    continue
+                if px[x - 1, y][3] < 128 or px[x + 1, y][3] < 128 or px[x, y - 1][3] < 128 or px[x, y + 1][3] < 128:
+                    edge.append((x, y, c))
+        for x, y, c in edge:
+            ink = min((px[x + dx, y + dy] for dx in (-3, -2, -1, 0, 1, 2, 3) for dy in (-3, -2, -1, 0, 1, 2, 3) if 0 <= x + dx < W and 0 <= y + dy < H and px[x + dx, y + dy][3] > 0), key=lambda p: sum(p[:3]))
+            lo = min(ink[:3])
+            a2 = max(0.0, min(1.0, (255 - min(c[:3])) / max(1, 255 - lo)))
+            px[x, y] = (ink[0], ink[1], ink[2], round(a2 * c[3]))
+# 마젠타 배경 가장자리에 남는 연보라 점 정리: 투명한 곳과 닿은 보랏빛 픽셀은 안쪽 이웃 색으로 바꾸고 그만큼 투명하게
+if keyed:
+    for _p in range(3):
+        fix = []
+        for y in range(1, H - 1):
+            for x in range(1, W - 1):
+                c = px[x, y]
+                if c[3] == 0:
+                    continue
+                m = max(min(c[0], c[2]) - c[1], c[1] - max(c[0], c[2]) - 30)  # 마젠타 또는 초록 키 잔여
+                if m <= 12:
+                    continue
+                if px[x - 1, y][3] == 0 or px[x + 1, y][3] == 0 or px[x, y - 1][3] == 0 or px[x, y + 1][3] == 0:
+                    nb = [px[x + dx, y + dy] for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2) if 0 <= x + dx < W and 0 <= y + dy < H]
+                    ok = [p for p in nb if p[3] > 200 and min(p[0], p[2]) - p[1] <= 12 and p[1] - max(p[0], p[2]) - 30 <= 12]
+                    base = min(ok, key=lambda p: sum(p[:3])) if ok else (c[0], c[1], c[1], 255)
+                    t = min(1.0, m / 120)
+                    fix.append((x, y, (base[0], base[1], base[2], round(c[3] * (1 - t)))))
+        for x, y, v in fix:
+            px[x, y] = v
+# 종이 구멍 뚫기 (2026-11-30, 수묵화·담채·수채 시리즈): 잎·줄기·가지 사이에 갇힌 흰 종이를 투명하게.
+#   예전 방식은 둘레가 연한 색(수채 잎)이면 '반짝임'으로 보고 남겨서, 대나무 잎 사이·소나무 솔잎 사이·난초 잎 사이에 흰 덩어리가 남았다(SUMUK2611).
+#   종이 구멍 = 거의 순백(245 이상이 60% 넘음) + 색기 없음(채도 평균 5 이하) + 종이 결(얼룩 표준편차 1.5 이상, 플랫 일러스트의 흰 채움은 결이 없음).
+#   흰 깃털(두루미)·흰 양털은 평균 220~230에 색기가 있어 건드리지 않는다. 플랫 손그림 시리즈(흰 면이 진짜 채움)는 이름에 수묵·수채·담채가 없으면 켜지지 않는다.
+import re as _re
+_paper = (len(sys.argv) > 4 and sys.argv[4] == "paper") or bool(_re.search(r"수묵|수채|담채|먹그림|watercolor|sumi", src + "|" + dst, _re.I))
+if _paper:
+    px = im.load(); W, H = im.size
+    near = bytearray(W * H)
+    for y in range(H):
+        for x in range(W):
+            c = px[x, y]
+            if c[3] > 200 and min(c[0], c[1], c[2]) > 215:
+                near[y * W + x] = 1
+    lab = bytearray(W * H)
+    minA2 = max(300, int(W * H * 0.00008))
+    punched = 0
+    for i0 in range(W * H):
+        if not near[i0] or lab[i0]:
+            continue
+        lab[i0] = 1; st = [i0]; reg = []
+        while st:
+            i = st.pop(); reg.append(i); x = i % W; y = i // W
+            if x > 0 and near[i - 1] and not lab[i - 1]: lab[i - 1] = 1; st.append(i - 1)
+            if x < W - 1 and near[i + 1] and not lab[i + 1]: lab[i + 1] = 1; st.append(i + 1)
+            if y > 0 and near[i - W] and not lab[i - W]: lab[i - W] = 1; st.append(i - W)
+            if y < H - 1 and near[i + W] and not lab[i + W]: lab[i + W] = 1; st.append(i + W)
+        if len(reg) < 40:
+            continue
+        n = len(reg); s = 0; s2 = 0; hi = 0; sat = 0
+        for i in reg:
+            c = px[i % W, i // W]; m = min(c[0], c[1], c[2]); s += m; s2 += m * m; hi += m >= 245; sat += max(c[0], c[1], c[2]) - m
+        mean = s / n; sd = max(0.0, s2 / n - mean * mean) ** 0.5
+        big = n >= minA2
+        if (big and hi / n >= 0.6 and sat / n <= 5 and mean >= 243 and sd >= 1.5) or (not big and hi / n >= 0.85 and sat / n <= 3 and mean >= 246):  # 작은 조각(솔잎 사이 흰 점)은 더 깐깐하게
+            for i in reg:
+                c = px[i % W, i // W]; px[i % W, i // W] = (c[0], c[1], c[2], 0)
+                lab[i] = 2
+            punched += 1
+    if punched:
+        # 구멍 둘레 2px: 물감이 종이에 번진 밝은 테두리를 흰색 기준으로 다시 매팅 → 어두운 바탕에서 흰 테가 안 보이게
+        ring = set()
+        for i in range(W * H):
+            if lab[i] == 2:
+                x = i % W; y = i // W
+                for dy in (-2, -1, 0, 1, 2):
+                    for dx in (-2, -1, 0, 1, 2):
+                        xx = x + dx; yy = y + dy
+                        if 0 <= xx < W and 0 <= yy < H and lab[yy * W + xx] != 2:
+                            ring.add(yy * W + xx)
+        for i in ring:
+            x = i % W; y = i // W; c = px[x, y]
+            if c[3] == 0:
+                continue
+            m = min(c[0], c[1], c[2])
+            if m < 150:
+                continue
+            a = max(0.0, min(1.0, (255 - m) / 70))
+            if a < 0.04:
+                px[x, y] = (c[0], c[1], c[2], 0); continue
+            rgb = [max(0, min(255, round((c[k] - 255 * (1 - a)) / a))) for k in range(3)]
+            px[x, y] = (rgb[0], rgb[1], rgb[2], round(c[3] * a))
+    print("paper holes:", punched, file=sys.stderr)
+# 여백 최소화: 그림이 있는 부분에 딱 맞게 자르기 (미캔 심사 AI가 여백을 반려함) — 정사각형으로 맞추지 않음
+alpha = im.getchannel("A").point(lambda a: 255 if a > 10 else 0)
+box = alpha.getbbox()
+if box and (box[2] - box[0]) * (box[3] - box[1]) < W * H * 0.995:
+    pad = 2
+    box = (max(0, box[0] - pad), max(0, box[1] - pad), min(W, box[2] + pad), min(H, box[3] + pad))
+    im = im.crop(box)
+W, H = im.size
+# 미캔 PNG 요소 규격: 일러스트 최소 1500px · 최대 9800px · 120dpi · 50MB 이하
+k = size / max(W, H)
+if min(W, H) * k < 1500:
+    k = 1500 / min(W, H)
+k = min(k, 9800 / max(W, H))
+if abs(k - 1) > 1e-3:
+    im = im.resize((max(1, round(W * k)), max(1, round(H * k))), Image.LANCZOS)
+im.save(dst, "PNG", dpi=(120, 120), optimize=True)
+print(dst)

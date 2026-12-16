@@ -1,0 +1,184 @@
+/* Stock Mate 로컬: 화면이 쓰는 기능(저장소·그림 엔진·AI·파일)을 이 PC의 서버(127.0.0.1)로 잇는다. */
+(() => {
+  'use strict';
+  window.__SM_LOCAL = true;
+  try { if (!localStorage.getItem('sm-engine')) localStorage.setItem('sm-engine', 'gpt'); } catch { }   // 설치형은 그림 엔진을 Codex(GPT 이미지)로 통일. 처음부터 연결된 채로 시작한다
+  const H = { 'X-StockMate': '1' };
+  const fail = (code, message) => Object.assign(new Error(message || code), { code, message: message || code });
+  async function api(path, bodyObj, raw) {
+    let r;
+    try { r = await fetch(path, bodyObj === undefined ? { headers: H } : { method: 'POST', headers: raw ? { ...H, 'Content-Type': raw.type } : { ...H, 'Content-Type': 'application/json' }, body: raw ? raw.body : JSON.stringify(bodyObj) }); }
+    catch (e) { throw fail('offline', 'Stock Mate 프로그램이 꺼져 있어요. 창을 닫고 다시 열어 주세요.'); }
+    let j; try { j = await r.json(); } catch { throw fail('bad_reply', '프로그램이 이상한 답을 보냈어요.'); }
+    if (j && j.error) throw fail(j.error.code || 'error', j.error.message);
+    return j;
+  }
+  const clone = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+
+  /* ---- db: 문서는 메모리에 두고 바뀔 때마다 파일로 ---- */
+  const docs = new Map(); const subs = new Set(); let loaded = null;
+  const load = () => loaded || (loaded = api('/api/db/all').then(j => { for (const [k, v] of Object.entries(j.docs || {})) docs.set(k, v); }));
+  const snapDoc = p => { const has = docs.has(p), v = has ? clone(docs.get(p)) : undefined; return { id: p.split('/').pop(), exists: has, data: () => v, metadata: { fromCache: false } }; };
+  const snapCol = c => { const pre = c + '/'; const list = [...docs.keys()].filter(k => k.startsWith(pre)).map(snapDoc); return { docs: list, size: list.length, empty: !list.length, metadata: { fromCache: false } }; };
+  let fireT = 0; const dirty = new Set();
+  const fire = p => { dirty.add(p); if (fireT) return; fireT = setTimeout(() => { fireT = 0; const d = [...dirty]; dirty.clear(); for (const s of [...subs]) { if (d.some(p => s.col ? p.startsWith(s.col + '/') : p === s.doc)) { try { s.cb(s.col ? snapCol(s.col) : snapDoc(s.doc)); } catch (e) { console.error(e); } } } }, 0); };
+  const sub = (s, onErr) => { subs.add(s); load().then(() => { if (subs.has(s)) s.cb(s.col ? snapCol(s.col) : snapDoc(s.doc)); }, e => onErr && onErr(e)); return () => subs.delete(s); };
+  const docRef = p => ({
+    id: p.split('/').pop(), path: p,
+    get: async () => { await load(); return snapDoc(p); },
+    set: async data => { await load(); const v = clone(data); docs.set(p, v); fire(p); await api('/api/db/set', { path: p, data: v }); },
+    update: async data => { await load(); const v = { ...(docs.get(p) || {}), ...clone(data) }; docs.set(p, v); fire(p); await api('/api/db/set', { path: p, data: v }); },
+    delete: async () => { await load(); docs.delete(p); fire(p); await api('/api/db/delete', { path: p }); },
+    onSnapshot: (cb, onErr) => sub({ doc: p, cb }, onErr),
+  });
+  const colRef = c => { const q = { doc: id => docRef(c + '/' + id), orderBy: () => q, limit: () => q, where: () => q, get: async () => { await load(); return snapCol(c); }, onSnapshot: (cb, onErr) => sub({ col: c, cb }, onErr) }; return q; };
+  const db = { doc: docRef, collection: colRef };
+
+  /* ---- 그림 엔진 ---- */
+  const mcp = {
+    callTool: async (_srv, tool, args) => { const j = await api('/api/tool', { tool, args }); const r = j.result || {}; return { ...r, payload: r.structuredContent }; },
+    listTools: async () => [{ name: 'generate_image' }, { name: 'read_result' }],
+  };
+
+  /* ---- AI: Codex ---- */
+  const b64 = blob => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => rej(fail('read', '그림을 읽지 못했어요.')); fr.readAsDataURL(blob); });
+  const asPrompt = input => typeof input === 'string' ? input : (input || []).map(m => (m.role === 'assistant' ? 'Assistant: ' : 'User: ') + m.content).join('\n\n');
+  async function ask(input, opts, json) {
+    const images = opts && opts.images ? await Promise.all([...opts.images].map(b64)) : [];
+    return api('/api/ai', { prompt: asPrompt(input), images, json, tier: (opts && opts.modelTier) || 'default' });
+  }
+  const sample = async (input, opts) => { const j = await ask(input, opts, false); if (opts && opts.onText) opts.onText({ text: j.text, delta: j.text }); return { text: j.text, truncated: false }; };
+  sample.json = async (input, opts) => (await ask(input, opts, true)).value;
+  sample.limits = async () => ({ images: { maxCount: 8 } });
+
+  /* ---- 파일 ---- */
+  const assets = {
+    upload: async blob => api('/api/blob', null, { type: blob.type || 'image/png', body: blob }),
+    list: async () => ({ assets: [], usage: {} }), delete: async () => { },
+  };
+  const downloads = { save: async ({ filename, data }) => { const blob = data instanceof Blob ? data : new Blob([data]); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename || 'stockmate'; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); } };
+  const permissions = { state: async () => 'granted', request: async n => Object.fromEntries((n || []).map(k => [k, 'granted'])), manage: async () => { } };
+
+  const caps = { db, mcp, sample, assets, downloads, permissions };
+  window.claude = { use: async name => caps[name] || null };
+
+  /* 프로그램에 살아 있다고 알림(창을 닫으면 프로그램도 꺼짐) + 처음 화면 걷기 */
+  const PID = Math.random().toString(36).slice(2, 10);
+  /* 설정 화면이 쓰는 정보(Codex가 깔려 있는지 등). 받아 오면 화면에 다시 그리라고 알린다 */
+  window.__smInfo = {};
+  /* 저장 폴더 이름은 화면이 처음 그려질 때부터 필요하므로 이것만 기다려서 받는다(이 PC 안이라 금방 온다) */
+  const ROOTS = window.__smRoots = { mican: '', out: '' }; const setRoot = r => { ROOTS.mican = ROOTS.out = r || '저장 폴더'; };
+  try { const x = new XMLHttpRequest(); x.open('GET', '/api/info', false); x.setRequestHeader('X-StockMate', '1'); x.send(); window.__smInfo = JSON.parse(x.responseText) || {}; } catch { }
+  /* 만든 사람 화면(config.json의 "dev": true)에서만 프롬프트 보기와 엔진 규칙 화면을 연다. 구매자 화면에는 규칙이 보이지 않는다 */
+  window.__smDev = window.__smInfo.dev === true;
+  window.addEventListener('DOMContentLoaded', () => { document.querySelectorAll('[data-smdev]').forEach(n => { if (window.__smDev) n.hidden = false; else n.remove(); }); if (!window.__smDev) document.querySelectorAll('[data-tab="engine"]').forEach(n => n.remove()); });
+  /* 실사 비율 고르기(2026-12-16 "실사 만들땐 비율 고를 수 있게 드롭다운도"): 종류가 실사일 때만 장수 옆에 보인다. '자동'이면 Mate가 쓰임에 맞춰 고른다 */
+  window.__smRatio = () => { let v = ''; try { v = localStorage.getItem('sm-ratio') || ''; } catch { } return /^(1:1|4:5|3:4|16:9|9:16)$/.test(v) ? v : ''; };
+  window.addEventListener('DOMContentLoaded', () => { const cnt = document.querySelector('.cnt'), cats = document.getElementById('cats'); if (!cnt || !cats) return;
+    const box = document.createElement('div'); box.className = 'cnt smratio'; box.id = 'smRatioBox'; box.hidden = true;
+    const sel = document.createElement('select'); sel.id = 'smRatio'; sel.setAttribute('aria-label', '실사 비율'); sel.title = '실사 비율';
+    for (const [v, t] of [['', '비율 자동'], ['4:5', '4:5 세로 · 피드'], ['1:1', '1:1 정사각'], ['3:4', '3:4 세로 · 상세페이지'], ['16:9', '16:9 가로 · 배너'], ['9:16', '9:16 세로 · 스토리']]) { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); }
+    sel.value = window.__smRatio(); sel.addEventListener('change', () => { try { localStorage.setItem('sm-ratio', sel.value); } catch { } const q = document.getElementById('q'); q && q.dispatchEvent(new Event('input', { bubbles: true })); });
+    box.appendChild(sel); cnt.after(box);
+    const st = document.createElement('style'); st.textContent = '.smratio{padding:0 4px}.smratio[hidden]{display:none}.smratio select{appearance:none;-webkit-appearance:none;border:0;background:transparent;font:inherit;font-weight:600;color:inherit;height:100%;padding:0 26px 0 12px;cursor:pointer;outline-offset:2px;background-image:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2710%27 height=%276%27%3E%3Cpath d=%27M1 1l4 4 4-4%27 fill=%27none%27 stroke=%27%238e8e93%27 stroke-width=%271.6%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center}'; document.head.appendChild(st);
+    const sync = () => { const c = cats.querySelector('[aria-checked="true"]'); box.hidden = !(c && c.dataset.cat === 'photo'); };
+    new MutationObserver(sync).observe(cats, { attributes: true, subtree: true, attributeFilter: ['aria-checked'] }); sync(); setTimeout(sync, 800); });
+  /* '저장'과 ZIP에 줄 진짜 파일: 투명 PNG는 누끼 저장본, 그 밖에는 세트 폴더의 저장본, 없으면 Codex가 만든 원본 */
+  window.__smReal = async (run, s, i, want) => { const im = (s.imgs || [])[i] || {}; const base = String(want || '').replace(/\.[a-z]+$/i, '');
+    const saved = ((run.savedPC && run.savedPC.files) || []).find(p => String(p).split(/[\\/]/).pop().replace(/\.[a-z]+$/i, '') === base);
+    for (const p of [im.cutFile, saved, (s.files || [])[i]].filter(Boolean)) { try { const r = await fetch('/api/file?p=' + encodeURIComponent(p), { headers: { 'X-StockMate': '1' } }); if (r.ok) return { blob: await r.blob(), name: String(p).split(/[\\/]/).pop() }; } catch { } }
+    return null; };
+  setRoot(window.__smInfo.saveRoot); const setFlat = f => { window.__smFlat = !!f; document.documentElement.classList.toggle('smflat', !!f); }; setFlat(window.__smInfo.saveFlat);   /* __smFlat: 세트 폴더가 저장 폴더 바로 아래(화면에 '_스톡메이트' 칸을 보이지 않는다) */
+  const refreshInfo = recheck => api('/api/info' + (recheck ? '?recheck=1' : '')).then(j => { window.__smInfo = j || {}; setRoot(j.saveRoot); setFlat(j && j.saveFlat); window.dispatchEvent(new Event('sm-info')); pyNote(); return j; }, () => null);
+
+  /* ---- 설치형 전용 화면 조각: 저장 폴더 고르기 창, Python 안내 ---- */
+  const css = document.createElement('style'); css.textContent = `
+.smd{position:fixed;inset:0;z-index:95;display:grid;place-items:center;padding:20px;background:rgb(20 24 34/.38);-webkit-app-region:no-drag}
+html.sk .smd{left:var(--pl);top:var(--pt);right:var(--pr);bottom:var(--pb);border-radius:var(--rad)}
+.smd>div{width:min(460px,100%);background:#fff;border-radius:20px;padding:24px;display:grid;gap:12px;box-shadow:0 30px 70px -20px rgb(0 20 60/.45);font:400 14px/1.55 "Pretendard Variable",sans-serif;color:#1c1c1e}
+.smd h2{margin:0;font-size:19px;font-weight:600;letter-spacing:-.02em}
+.smd p{margin:0;color:#5b6070}
+.smd .row{display:flex;gap:8px}
+.smd input{flex:1;min-width:0;height:42px;border-radius:11px;border:1px solid #d5dae3;padding:0 12px;font:500 14px "Pretendard Variable",sans-serif;color:#1c1c1e;background:#f7f8fa}
+.smd input:focus{outline:2px solid #007aff;outline-offset:1px;background:#fff}
+.smd button{font:inherit;cursor:pointer;border:0;border-radius:11px;height:42px;padding:0 16px;font-weight:600;white-space:nowrap}
+.smd .pick{background:#eef1f5;color:#1c1c1e}.smd .pick:hover{background:#e3e7ee}
+.smd .ok{background:#007aff;color:#fff;height:46px;font-size:15px}.smd .ok:disabled{opacity:.45;cursor:default}
+.smd .no{background:none;color:#5b6070;font-weight:500;height:36px}
+.smd .err{color:#c0392b;min-height:1.4em;font-size:13px}
+.smpy{display:flex;gap:12px;align-items:flex-start;margin:0 0 14px;padding:14px 16px;border-radius:14px;background:#fff6e5;font:400 14px/1.55 "Pretendard Variable",sans-serif;color:#1c1c1e}
+.smpy b{font-weight:600;display:block}.smpy code{font:500 13px ui-monospace,Consolas,monospace;background:#fff;border-radius:6px;padding:2px 7px;user-select:all}
+.smpy button{margin-left:auto;flex:none;font:inherit;font-weight:600;border:0;border-radius:999px;height:34px;padding:0 14px;background:#007aff;color:#fff;cursor:pointer}
+html.smflat .srow:has([data-svin="base"]){display:none}
+.smup{background:#eaf3ff}.smup span{display:block;color:#3d4350}
+.engs>.eng-c:nth-child(n+2){display:none}.engs{grid-template-columns:minmax(0,1fr)!important}
+`; document.head.appendChild(css);
+  let dlg = null;
+  function askFolder(then) {
+    if (dlg) return; const info = window.__smInfo || {}, sh = window.smShell, first = !info.saveRoot;
+    dlg = document.createElement('div'); dlg.className = 'smd'; dlg.setAttribute('role', 'dialog'); dlg.setAttribute('aria-modal', 'true'); dlg.setAttribute('aria-label', '저장 폴더');
+    dlg.innerHTML = '<div><h2></h2><p></p><div class="row"><input type="text" spellcheck="false" aria-label="저장 폴더 경로"><button type="button" class="pick">폴더 고르기</button></div><p class="err" role="alert"></p><button type="button" class="ok"></button><button type="button" class="no">나중에</button></div>';
+    const [h, d] = [dlg.querySelector('h2'), dlg.querySelector('p')], inp = dlg.querySelector('input'), pick = dlg.querySelector('.pick'), ok = dlg.querySelector('.ok'), no = dlg.querySelector('.no'), err = dlg.querySelector('.err');
+    h.textContent = first ? '그림을 어디에 저장할까요?' : '저장 폴더 바꾸기'; d.textContent = first ? '만든 그림은 이 폴더 안에 세트별로 모여요. 나중에 저장 설정에서 바꿀 수 있어요.' : '바꾼 폴더는 다음에 만드는 세트부터 써요. 이미 만든 그림은 옮기지 않아요.';
+    inp.value = info.saveRoot || info.saveSuggest || ''; ok.textContent = first ? '이 폴더로 시작' : '이 폴더로 바꾸기'; if (!sh || !sh.pickFolder) pick.hidden = true;
+    const close = () => { if (dlg) { dlg.remove(); dlg = null; } };
+    pick.onclick = async () => { const f = await sh.pickFolder(inp.value); if (f) { inp.value = f; err.textContent = ''; } };
+    ok.onclick = async () => { err.textContent = ''; ok.disabled = true; try { const j = await api('/api/config', { saveRoot: inp.value }); window.__smInfo = { ...window.__smInfo, saveRoot: j.saveRoot, saveFlat: !!j.saveFlat }; setFlat(j.saveFlat); setRoot(j.saveRoot); close(); const q = document.getElementById('q'); q && q.dispatchEvent(new Event('input', { bubbles: true })); then && then(); } catch (e) { err.textContent = (e && e.message) || '저장 폴더를 정하지 못했어요.'; ok.disabled = false; } };
+    no.onclick = close; dlg.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } if (e.key === 'Enter' && e.target === inp) { e.preventDefault(); ok.click(); } });
+    document.body.appendChild(dlg); inp.focus(); inp.select();
+  }
+  /* 처음 "만들기"를 누를 때 저장 폴더부터 정한다 */
+  document.addEventListener('submit', e => { if (!e.target || e.target.id !== 'maker' || (window.__smInfo || {}).saveRoot) return; e.preventDefault(); e.stopImmediatePropagation(); askFolder(() => e.target.requestSubmit()); }, true);
+  document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('[data-smpick]'); if (!b) return; e.preventDefault(); if (document.querySelector('#now .s1.on')) { const m = document.querySelector('[data-smroot]'); if (m) m.textContent = '그리는 중에는 바꿀 수 없어요. 끝난 뒤에 눌러 주세요.'; return; } askFolder(() => { const m = document.querySelector('[data-smroot]'); if (m) m.textContent = ROOTS.mican; }); }, true);
+  /* Python이 없으면 무엇이 안 되고 무엇을 깔아야 하는지 만들기 화면 위에 알려 준다 */
+  /* ---- Codex 준비: 없으면 받아 넣고, 로그인이 안 돼 있으면 로그인 창을 띄운다(명령 창을 열 필요 없게) ---- */
+  let cxT = 0, cxWas = '';
+  function cxDraw(c) {
+    const host = document.querySelector('main'); let n = document.getElementById('smCx'); if (!host || !c) return;
+    const show = (key, title, line, btn, fn, url) => { if (!n) { n = document.createElement('div'); n.id = 'smCx'; n.className = 'smpy smup'; n.setAttribute('role', 'status'); host.prepend(n); }
+      if (n.dataset.k === key + '|' + line + '|' + (url || '')) return; n.dataset.k = key + '|' + line + '|' + (url || ''); n.innerHTML = '<div><b></b><span></span></div>' + (btn ? '<button type="button"></button>' : ''); n.querySelector('b').textContent = title; n.querySelector('span').textContent = line;
+      if (url) { const u = document.createElement('code'); u.textContent = url; u.style.cssText = 'display:block;margin-top:6px;word-break:break-all'; n.querySelector('div').appendChild(u); }
+      if (btn) { const b = n.querySelector('button'); b.textContent = btn; b.onclick = fn; } };
+    const state = !c.installed ? (c.installing ? 'installing' : 'none') : c.loginRunning ? 'login' : c.logged === false ? 'out' : 'ok';
+    if (cxWas && cxWas !== state && (state === 'ok' || cxWas === 'installing')) refreshInfo(); cxWas = state;
+    if (state === 'none') return show('none', '그림을 그리는 Codex가 아직 없어요.', c.err || 'ChatGPT 계정으로 그림을 그리는 도구예요. 단추를 누르면 받아서 넣어요(1~3분).', 'Codex 설치', () => api('/api/codex/install', {}).then(cxLoop, () => { }));
+    if (state === 'installing') return show('installing', 'Codex를 넣는 중이에요.', '1~3분 걸려요. 끝나면 알려 드릴게요.', '');
+    if (state === 'out') return show('out', 'ChatGPT 계정으로 한 번 로그인해 주세요.', '단추를 누르면 브라우저에 로그인 화면이 열려요. 그림은 그 계정으로 그려요.', '로그인하기', () => api('/api/codex/login', {}).then(cxLoop, () => { }));
+    if (state === 'login') return show('login', '브라우저에서 로그인을 마치면 자동으로 이어져요.', c.loginUrl ? '브라우저가 안 열리면 아래 주소를 복사해 열어 주세요.' : '브라우저에 ChatGPT 로그인 화면을 여는 중이에요.', '', null, c.loginUrl);
+    if (n) n.remove();
+  }
+  /* 설정의 그림 엔진 카드에 있는 같은 단추 */
+  document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('[data-smcx]'); if (!b) return; e.preventDefault(); b.disabled = true; b.textContent = b.dataset.smcx === 'install' ? '넣는 중이에요' : '브라우저를 여는 중이에요'; api('/api/codex/' + (b.dataset.smcx === 'install' ? 'install' : 'login'), {}).then(cxLoop, () => { b.disabled = false; }); }, true);
+  const cxPoll = check => api('/api/codex' + (check ? '?check=' + check : '')).then(c => { cxDraw(c); return c; }, () => null);
+  function cxLoop() { clearInterval(cxT); cxPoll(''); cxT = setInterval(async () => { const c = await cxPoll('force'); if (!c || !(c.installing || c.loginRunning)) { clearInterval(cxT); cxT = 0; } }, 3000); }   /* 넣는 중·로그인 중일 때만 3초마다 본다 */
+  window.addEventListener('DOMContentLoaded', () => { setTimeout(() => cxPoll('1').then(c => { if (c && (c.installing || c.loginRunning)) cxLoop(); }), 1800); });
+  function pyNote() { const py = (window.__smInfo || {}).python, host = document.querySelector('main'); let n = document.getElementById('smPy'); if (!py || py.ok || py.why === 'checking' || !host) { n && n.remove(); return; }
+    if (!n) { n = document.createElement('div'); n.id = 'smPy'; n.className = 'smpy'; n.setAttribute('role', 'status'); host.prepend(n); }
+    const mod = py.why === 'modules'; n.innerHTML = '<div><b></b><span></span></div><button type="button">다시 확인</button>'; n.querySelector('b').textContent = mod ? 'Python에 Pillow와 numpy가 없어요.' : 'Python이 없어요.';
+    const sp = n.querySelector('span'); sp.append(mod ? '투명 PNG와 SVG를 만들 수 없어요. 명령 프롬프트에 ' : '그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. python.org 에서 Python을 설치한 뒤, 명령 프롬프트에 '); const c = document.createElement('code'); c.textContent = 'python -m pip install pillow numpy'; sp.append(c, ' 를 입력해 주세요.');
+    n.querySelector('button').onclick = async ev => { ev.target.disabled = true; ev.target.textContent = '확인하는 중'; await refreshInfo(true); }; }
+  /* ---- 업데이트: 새 버전은 프로그램이 알아서 받아 두고 다음에 켤 때 바뀐다. 여기서는 알리기만 한다 ---- */
+  let upLast = null, upFast = 0;
+  const upWord = u => !u ? '' : u.status === 'checking' ? ' · 새 버전 확인하는 중' : u.status === 'downloading' ? ` · 새 버전(${u.latest}) 받는 중 ${u.done}/${u.total}` : u.status === 'ready' ? ` · 새 버전(${u.latest}) 준비됨, 다음에 켤 때 바뀌어요` : u.status === 'uptodate' ? ' · 최신 버전이에요' : u.status === 'held' ? ` · 새 버전(${u.latest})이 이 PC에서 켜지지 않아 다음 버전을 기다려요` : u.status === 'error' ? ' · ' + (u.error || '확인하지 못했어요') : '';
+  const verFill = () => { const m = document.querySelector('[data-smver]'); if (!m) return; const t = 'Stock Mate ' + ((upLast && upLast.current) || (window.__smInfo || {}).version || '') + upWord(upLast); if (m.textContent !== t) m.textContent = t; };
+  function upDraw(u) {
+    upLast = u; verFill(); const sh = window.smShell, host = document.querySelector('main'); let n = document.getElementById('smUp');
+    const show = (title, line, btn, fn) => { if (!host) return; if (!n) { n = document.createElement('div'); n.id = 'smUp'; n.className = 'smpy smup'; n.setAttribute('role', 'status'); host.prepend(n); }
+      const key = title + '|' + btn; if (n.dataset.k === key) return; n.dataset.k = key; n.innerHTML = '<div><b></b><span></span></div>' + (btn ? '<button type="button"></button>' : ''); n.querySelector('b').textContent = title; n.querySelector('span').textContent = line; if (btn) { const b = n.querySelector('button'); b.textContent = btn; b.onclick = fn; } };
+    const seen = async () => { try { await api('/api/update/seen', {}); } catch { } if (n) { n.remove(); n = null; } upPoll(); };
+    if (u.just && u.just.version) return show(u.just.version + ' 버전으로 업데이트했어요.', (u.just.notes || []).join(' · '), '확인', seen);
+    if (u.just && u.just.rolledBack) return show(`새 버전(${u.just.rolledBack})이 이 PC에서 켜지지 않아 이전 버전으로 돌아왔어요.`, '지금 버전은 그대로 쓸 수 있어요. 다음 버전이 나오면 다시 받아요.', '확인', seen);
+    if (u.status === 'ready') return show(`새 버전(${u.latest})을 받아 두었어요.`, '다음에 켤 때 자동으로 바뀌어요.', sh && sh.relaunch ? '지금 다시 시작' : '', () => { if (document.querySelector('#now .s1.on')) { n.querySelector('span').textContent = '그리는 중에는 다시 시작할 수 없어요. 끝난 뒤에 눌러 주세요.'; return; } sh.relaunch(); });
+    if (n) n.remove();
+  }
+  const upPoll = () => api('/api/update').then(u => { upDraw(u); const moving = u.status === 'checking' || u.status === 'downloading'; if (moving && !upFast) upFast = setInterval(upPoll, 2000); if (!moving && upFast) { clearInterval(upFast); upFast = 0; } }, () => { });
+  window.addEventListener('DOMContentLoaded', () => { setTimeout(upPoll, 2500); setTimeout(upPoll, 26000); setInterval(upPoll, 60000); setInterval(verFill, 1200); });
+  document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('[data-smupd]'); if (!b) return; e.preventDefault(); api('/api/update/check', {}).then(u => { upDraw(u); if (!upFast) upFast = setInterval(upPoll, 2000); }, () => { }); }, true);
+  window.addEventListener('DOMContentLoaded', () => { let k = 0; const t = setInterval(async () => { const j = await refreshInfo(); if ((j && j.python && j.python.why !== 'checking') || ++k > 20) clearInterval(t); }, 1500); });
+  const ping = () => fetch('/api/ping?id=' + PID, { headers: H }).catch(() => { });
+  window.addEventListener('pagehide', () => { try { navigator.sendBeacon('/api/bye?id=' + PID); } catch { } });
+  ping(); setInterval(ping, 5000); document.addEventListener('visibilitychange', ping);
+  window.__smNotify = async body => { try { if (!('Notification' in window)) return; if (Notification.permission === 'default') await Notification.requestPermission(); if (Notification.permission === 'granted') new Notification('Stock Mate', { body: String(body).slice(0, 200), icon: '/icon.png' }); } catch { } };
+  const hideSplash = () => { const s = document.getElementById('smSplash'); if (s) { s.classList.add('out'); setTimeout(() => s.remove(), 700); } };
+  window.addEventListener('DOMContentLoaded', () => { load().then(() => setTimeout(hideSplash, 650), () => setTimeout(hideSplash, 650)); });
+})();

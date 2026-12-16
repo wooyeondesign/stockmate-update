@@ -1,0 +1,64 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>포켓 노트</title>
+<style>
+@font-face{font-family:"Pretendard Variable";src:url("fonts/PretendardVariable.woff2") format("woff2-variations");font-weight:100 900}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;width:100%;background:transparent;overflow:hidden}
+body{width:100vw;font:400 14px/1.5 "Pretendard Variable",sans-serif;color:#1c1c1e;-webkit-font-smoothing:antialiased;padding:14px 12px 16px 8px;user-select:none}
+/* 표지 위에 종이 묶음, 그 위에 윗장. 위쪽 스프링과 머리글을 잡고 끌면 움직인다 */
+.cover{position:relative;height:100%;border-radius:16px;background:linear-gradient(#cdd1d8,#bfc4cd);padding:16px 9px 9px 5px;box-shadow:0 12px 18px -10px rgb(20 30 60/.5),0 2px 5px rgb(20 30 60/.2),inset 0 0 0 1px rgb(0 0 0/.07),inset 0 1px 0 rgb(255 255 255/.55);-webkit-app-region:drag}
+.note{position:relative;height:100%;background:#fff;border-radius:6px 6px 10px 8px;padding:24px 18px 14px;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto auto 1fr auto;gap:12px;
+  box-shadow:0 0 0 1px rgb(30 40 60/.1),2px 2px 0 0 #fcfcfd,2px 2px 0 1px #c5cad3,4px 4px 0 0 #f4f5f7,4px 4px 0 1px #b9bec8,6px 7px 7px -3px rgb(20 30 60/.3)}
+.ring{position:absolute;z-index:2;left:26px;right:30px;top:-9px;height:36px;pointer-events:none;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='36' viewBox='0 0 22 36'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='0'%3E%3Cstop offset='0' stop-color='%23f6f7f9'/%3E%3Cstop offset='.42' stop-color='%23c3c8d1'/%3E%3Cstop offset='.8' stop-color='%238d939e'/%3E%3Cstop offset='1' stop-color='%23a7adb7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='11' cy='26' r='3.6' fill='%23aab0bb'/%3E%3Ccircle cx='11.6' cy='26' r='3' fill='%23d9dde4'/%3E%3Crect x='9.6' y='5' width='7' height='22' rx='3.5' fill='%231c2230' opacity='.16'/%3E%3Crect x='7.5' y='4' width='7' height='23' rx='3.5' fill='url(%23g)' stroke='%237b818c' stroke-width='.6'/%3E%3Crect x='8.7' y='7' width='1.3' height='16' rx='.65' fill='%23fff' opacity='.75'/%3E%3C/svg%3E") 0 0/22px 36px space no-repeat}
+h1{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;letter-spacing:-.01em;-webkit-app-region:drag;cursor:default}
+h1 small{font-weight:400;font-size:12px;color:#6b7080;margin-left:auto}
+h1 button{all:unset;cursor:pointer;width:26px;height:26px;border-radius:7px;display:grid;place-items:center;color:#6b7080;margin-right:-6px;-webkit-app-region:no-drag}
+h1 button:hover{background:rgb(120 120 128/.14);color:#1c1c1e}
+form{display:flex;gap:8px;align-items:center;border-bottom:1.5px solid #dbe7fb;padding-bottom:8px;-webkit-app-region:no-drag}
+input{flex:1;min-width:0;border:0;outline:0;font:500 17px "Pretendard Variable";letter-spacing:-.02em;background:none;color:#1c1c1e;user-select:text}
+input::placeholder{color:#a3a8b5;font-weight:400}
+button{font:inherit;cursor:pointer}
+.go{border:0;color:#fff;background:#007aff;border-radius:999px;height:36px;padding:0 16px;font-weight:600;font-size:13.5px;white-space:nowrap}
+.go:disabled{opacity:.4;cursor:default}
+.st{display:flex;align-items:center;gap:7px;font-size:12.5px;color:#565b6b;min-height:18px;-webkit-app-region:no-drag}
+.st i{width:7px;height:7px;border-radius:50%;background:#c2c7d0;flex:none}
+.st.on i{background:#007aff;animation:pulse 1.2s ease-in-out infinite}
+.st.warn i{background:#ff9500}
+@keyframes pulse{50%{transform:scale(1.6);opacity:.45}}
+.six{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-content:start;min-height:0;overflow:hidden;-webkit-app-region:no-drag}
+.six button{all:unset;cursor:pointer;min-width:0;aspect-ratio:1;position:relative;border-radius:10px;overflow:hidden}
+.six button:hover{background:#f2f4f8}
+.six img{position:absolute;inset:6%;width:88%;height:88%;object-fit:contain;-webkit-user-drag:none}
+.empty{grid-column:1/-1;align-self:center;text-align:center;color:#8a90a0;font-size:13.5px;padding:30px 10px}
+.ft{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:#565b6b;-webkit-app-region:no-drag}
+.ft button{all:unset;cursor:pointer;font-weight:600;color:#007aff;padding:4px 2px}
+.ft button.q{color:#8a90a0;font-weight:500}
+:focus-visible{outline:2px solid #007aff;outline-offset:2px;border-radius:6px}
+@media(prefers-reduced-motion:reduce){.st.on i{animation:none}}
+</style></head><body><div class="cover"><div class="ring"></div><div class="note">
+<h1>포켓 노트<small id="cnt"></small><button type="button" id="hide" title="트레이로 넣기" aria-label="트레이로 넣기"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></h1>
+<form id="f"><input id="t" placeholder="레몬 12개, 클립아트로" autocomplete="off" aria-label="그릴 것"><button class="go" id="go" disabled>그려 줘</button></form>
+<p class="st" id="st" role="status"><i></i><span id="stx">쉬는 중</span></p>
+<div class="six" id="six"></div>
+<div class="ft"><button type="button" class="q" id="quit">끝내기</button><button type="button" id="open">큰 노트 펼치기</button></div>
+</div></div>
+<script>
+const H={'X-StockMate':'1'},$=s=>document.querySelector(s),sh=window.smShell||{};let note='',noteUntil=0,last='';
+const say=(t,ms=6000)=>{note=t;noteUntil=Date.now()+ms;paint()};
+let stat=null;const paint=()=>{const st=$('#st'),on=Date.now()<noteUntil;st.className='st'+(stat&&stat.busy?' on':'')+(stat&&stat.need?' warn':'');$('#stx').textContent=on?note:(stat&&stat.need?'큰 노트에서 그림 엔진을 먼저 연결해 주세요':(stat&&stat.text)||'쉬는 중')};
+window.smRefresh=async()=>{const six=$('#six');
+  try{stat=sh.status?await sh.status():null}catch(e){stat=null}paint();
+  try{const j=await (await fetch('/api/db/all',{headers:H})).json();const runs=Object.entries(j.docs||{}).filter(([k])=>k.startsWith('runs/')).map(([,v])=>v).sort((a,b)=>String(b.at).localeCompare(String(a.at)));
+  const ids=[];let today=0;const d0=new Date().toDateString();
+  for(const r of runs){const mine=new Date(r.at).toDateString()===d0;for(const s of r.sides||[])for(const im of s.imgs||[]){const id=im&&(im.cut||im.raw||im.id);if(!id||im.del)continue;if(mine)today++;if(ids.length<6)ids.push(id)}}
+  $('#cnt').textContent=today?`오늘 ${today}장`:'';const key=ids.join();if(key===last&&six.childElementCount)return;last=key;six.replaceChildren();
+  if(!ids.length){const p=document.createElement('p');p.className='empty';p.textContent='아직 그린 그림이 없어요. 위에 한 줄 적어 보세요.';six.append(p);return}
+  for(const id of ids){const b=document.createElement('button');b.type='button';b.setAttribute('aria-label','큰 노트에서 보기');const i=new Image();i.src='/_blob/'+encodeURIComponent(id);i.alt='';b.append(i);b.onclick=()=>sh.openNote&&sh.openNote();six.append(b)}
+ }catch(e){last='';six.replaceChildren();const p=document.createElement('p');p.className='empty';p.textContent='노트를 읽지 못했어요. 큰 노트를 펼쳐서 확인해 주세요.';six.append(p)}};
+$('#t').addEventListener('input',()=>{$('#go').disabled=!$('#t').value.trim()});
+$('#f').addEventListener('submit',async e=>{e.preventDefault();const v=$('#t').value.trim();if(!v||!sh.make)return;$('#go').disabled=true;say('큰 노트에 전하는 중이에요');
+  let r=null;try{r=await sh.make(v)}catch(e){}
+  if(r==='ok'){$('#t').value='';say('받았어요. 뒤에서 그리고, 다 되면 여기에 붙여요')}else if(r==='busy'){say('큰 노트가 아직 준비 중이에요. 잠시 뒤에 다시 눌러 주세요');$('#go').disabled=false}else{say('큰 노트에서 먼저 확인할 것이 있어요');$('#go').disabled=false}
+  smRefresh()});
+$('#open').onclick=()=>sh.openNote&&sh.openNote();$('#quit').onclick=()=>sh.quit&&sh.quit();$('#hide').onclick=()=>sh.close&&sh.close();
+addEventListener('keydown',e=>{if(e.key==='Escape'&&sh.close)sh.close()});smRefresh();setInterval(()=>{if(!document.hidden)smRefresh()},3000);
+</script></body></html>

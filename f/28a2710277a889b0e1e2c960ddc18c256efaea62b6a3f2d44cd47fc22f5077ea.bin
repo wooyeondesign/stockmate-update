@@ -1,0 +1,77 @@
+/* Stock Mate 스케치북 껍데기 (자체 창에서만: html.sk)
+   창 바탕은 투명. 그 위에 표지 → 종이 묶음(두께) → 책갈피 → 맨 윗장(화면) → 스프링 순서로 쌓는다. */
+html.sk{--ml:14px;--mt:14px;--mb:24px;--mr:46px;--cl:22px;--ct:6px;--cb:12px;--cr:12px;
+  --pl:calc(var(--ml) + var(--cl));--pt:calc(var(--mt) + var(--ct));--pr:calc(var(--mr) + var(--cr));--pb:calc(var(--mb) + var(--cb));
+  --rad:6px 10px 10px 6px;--mid:calc(50% + (var(--pl) - var(--pr)) / 2);
+  height:100%;overflow:hidden;background:linear-gradient(transparent,transparent)}   /* 그림을 하나 깔아 둬야 body의 흰 바탕이 창 전체로 번지지 않는다 */
+html.sk:not(.sk-el){background:#e6e9ef}            /* 브라우저에서 미리 볼 때만 바탕색 */
+html.sk.sk-solid{background:#dfe3ea}               /* 투명 창을 못 쓰는 PC용 */
+/* 맨 윗장 = 화면. 여기서만 스크롤한다 */
+html.sk body{position:fixed;z-index:3;left:var(--pl);top:var(--pt);right:var(--pr);bottom:var(--pb);margin:0;padding:0 0 58px;overflow:hidden auto;background:#fff;border-radius:var(--rad);
+  box-shadow:0 0 0 1px rgb(30 40 60/.1),3px 3px 5px -2px rgb(30 40 60/.28);scrollbar-width:none;-webkit-app-region:no-drag}   /* 화면은 끌기 자리가 아니다(표지 위에 겹쳐 있으므로 꼭 필요) */
+html.sk body::-webkit-scrollbar{width:0;height:0}
+html.sk .app{min-height:100%}
+/* 표지: 종이보다 조금 큰 회색 보드지. 잡고 끌면 창이 움직인다 */
+html.sk .sk-cover{position:fixed;z-index:0;left:var(--ml);top:var(--mt);right:var(--mr);bottom:var(--mb);border-radius:14px;background:linear-gradient(#cdd1d8,#bfc4cd);-webkit-app-region:drag;
+  box-shadow:0 14px 22px -10px rgb(20 30 60/.5),0 2px 6px rgb(20 30 60/.22),inset 0 0 0 1px rgb(0 0 0/.07),inset 0 1px 0 rgb(255 255 255/.55)}
+/* 종이 두께: 윗장 아래로 석 장이 오른쪽 아래로 조금씩 삐져나온다 */
+html.sk .sk-stack{position:fixed;z-index:1;left:var(--pl);top:var(--pt);right:var(--pr);bottom:var(--pb);border-radius:var(--rad);background:#fff;pointer-events:none;
+  box-shadow:2px 2px 0 0 #fcfcfd,2px 2px 0 1px #c5cad3,4px 4px 0 0 #f6f7f9,4px 4px 0 1px #c5cad3,6px 6px 0 0 #eff1f4,6px 6px 0 1px #b9bec8,9px 10px 9px -4px rgb(20 30 60/.3)}
+/* 스프링: 작고 둥근 고리 */
+html.sk .sk-ring{position:fixed;z-index:4;pointer-events:none;left:calc(var(--ml) + 5px);top:calc(var(--pt) + 18px);bottom:calc(var(--pb) + 18px);width:36px;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='36' height='22' viewBox='0 0 36 22'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23f6f7f9'/%3E%3Cstop offset='.42' stop-color='%23c3c8d1'/%3E%3Cstop offset='.8' stop-color='%238d939e'/%3E%3Cstop offset='1' stop-color='%23a7adb7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='26' cy='11' r='3.6' fill='%23aab0bb'/%3E%3Ccircle cx='26' cy='11.6' r='3' fill='%23d9dde4'/%3E%3Crect x='5' y='9.6' width='22' height='7' rx='3.5' fill='%231c2230' opacity='.16'/%3E%3Crect x='4' y='7.5' width='23' height='7' rx='3.5' fill='url%28%23g%29' stroke='%237b818c' stroke-width='.6'/%3E%3Crect x='7' y='8.7' width='16' height='1.3' rx='.65' fill='%23fff' opacity='.75'/%3E%3C/svg%3E") 0 0/36px 22px no-repeat space}
+/* 책갈피: 윗장 밑에 끼워져 종이 밖으로 나온 색인 탭. 글자는 세로 */
+html.sk .sk-marks{position:fixed;z-index:2;left:calc(100% - var(--pr) - 16px);top:calc(var(--pt) + 96px);display:grid;gap:7px;justify-items:start;-webkit-app-region:no-drag}
+html.sk .sk-marks button{all:unset;box-sizing:border-box;cursor:pointer;width:62px;padding:13px 7px 13px 30px;border-radius:0 9px 9px 0;display:grid;place-items:center;background:#d9dce3;color:#1c1c1e;
+  box-shadow:2px 3px 6px -3px rgb(20 30 60/.5),inset 0 1px 0 rgb(255 255 255/.4),inset -1px 0 0 rgb(0 0 0/.06);transform:translateX(-8px);transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
+html.sk .sk-marks button span{writing-mode:vertical-rl;text-orientation:upright;font:600 12.5px/1 "Pretendard Variable",sans-serif;letter-spacing:.08em;white-space:nowrap}
+html.sk .sk-marks button:nth-child(1){background:#007aff;color:#fff}
+html.sk .sk-marks button:nth-child(2){background:#ffd60a}
+html.sk .sk-marks button:hover{transform:translateX(-4px)}
+html.sk .sk-marks button[aria-selected=true]{transform:translateX(0)}
+html.sk .sk-marks button:focus-visible{box-shadow:2px 3px 6px -3px rgb(20 30 60/.5),inset 0 0 0 2px rgb(28 28 30/.55)}
+html.sk:has(#lb:not([hidden])) .sk-marks{pointer-events:none;opacity:.55}   /* 크게 보기 중에는 책갈피를 잠깐 쉬게 */
+/* 창 크기 조절 손잡이: 표지 가장자리 */
+html.sk .sk-grip{position:fixed;z-index:1;-webkit-app-region:no-drag;touch-action:none}
+html.sk .sk-grip.n{left:calc(var(--ml) + 14px);right:calc(var(--mr) + 14px);top:calc(var(--mt) - 3px);height:7px;cursor:ns-resize}
+html.sk .sk-grip.s{left:calc(var(--ml) + 14px);right:calc(var(--mr) + 14px);bottom:calc(var(--mb) - 3px);height:8px;cursor:ns-resize}
+html.sk .sk-grip.w{left:calc(var(--ml) - 3px);top:calc(var(--mt) + 14px);bottom:calc(var(--mb) + 14px);width:7px;cursor:ew-resize}
+html.sk .sk-grip.e{right:calc(var(--mr) - 3px);top:calc(var(--mt) + 14px);bottom:calc(var(--mb) + 14px);width:8px;cursor:ew-resize}
+html.sk .sk-grip.nw,html.sk .sk-grip.ne,html.sk .sk-grip.sw,html.sk .sk-grip.se{width:17px;height:17px}
+html.sk .sk-grip.nw{left:calc(var(--ml) - 3px);top:calc(var(--mt) - 3px);cursor:nwse-resize}
+html.sk .sk-grip.ne{right:calc(var(--mr) - 3px);top:calc(var(--mt) - 3px);cursor:nesw-resize}
+html.sk .sk-grip.sw{left:calc(var(--ml) - 3px);bottom:calc(var(--mb) - 3px);cursor:nesw-resize}
+html.sk .sk-grip.se{right:calc(var(--mr) - 3px);bottom:calc(var(--mb) - 3px);cursor:nwse-resize}
+/* 맨 위 줄: 로고 왼쪽, 창 단추 오른쪽. 빈 곳을 잡고 창을 끌 수 있다 */
+html.sk .gnb{top:0;height:58px;padding:0 18px 0 26px;grid-template-columns:auto 1fr auto;grid-template-areas:"logo . right";background:#fff;-webkit-backdrop-filter:none;backdrop-filter:none;border-bottom:0;-webkit-app-region:drag}
+html.sk .gnb .gseg{display:none}
+html.sk .gnb .logo{grid-area:logo;justify-self:start}
+html.sk .gnb .gright{grid-area:right}
+html.sk .gnb button,html.sk .gnb a{-webkit-app-region:no-drag}
+html.sk .sk-wc{display:flex;gap:2px;margin-left:8px;padding-left:10px;border-left:1px solid rgb(60 60 67/.16)}
+html.sk .sk-wc button{all:unset;cursor:pointer;width:34px;height:30px;border-radius:8px;display:grid;place-items:center;color:#3c3c43;-webkit-app-region:no-drag}
+html.sk .sk-wc button:hover{background:rgb(120 120 128/.14)}
+html.sk .sk-wc button.x:hover{background:#ff3b30;color:#fff}
+html.sk .sk-wc button:focus-visible{outline:2px solid #007aff;outline-offset:1px}
+html.sk .sk-wc svg{width:13px;height:13px}
+/* 입력 = 테이프로 붙인 메모지 */
+html.sk .composer{top:58px;background:#fff;box-shadow:none;padding-top:26px}
+html.sk .composer .cin{position:relative;background:#fff;border-radius:6px;box-shadow:0 0 0 1px rgb(20 40 80/.07),0 16px 30px -20px rgb(20 40 80/.4);padding-left:46px}
+html.sk .composer .cin::before{content:"";position:absolute;left:30px;top:0;bottom:0;width:1.5px;background:#ff9aa2;border-radius:2px}
+html.sk .composer .cin::after{content:"";position:absolute;left:50%;top:-12px;width:118px;height:24px;margin-left:-59px;background:rgb(255 214 10/.82);transform:rotate(-1.4deg);clip-path:polygon(0 0,100% 0,97% 50%,100% 100%,0 100%,3% 50%);pointer-events:none}
+/* 세트 = 종이 위에 바로. 카드·그림자·체크무늬 없이 */
+html.sk #runs .run{background:none;box-shadow:none;border-radius:0;border-top:1.5px dashed #c9d1de;padding:22px 4px 18px;margin-bottom:6px}
+html.sk #runs .run:first-child{border-top:0}
+html.sk #runs .run .rtitle{display:inline-block;background:rgb(0 122 255/.14);padding:5px 16px 5px 13px;clip-path:polygon(0 0,100% 0,calc(100% - 5px) 50%,100% 100%,0 100%,5px 50%);transform:rotate(-.6deg);transform-origin:0 50%}
+html.sk .tile,html.sk .tile.cut,html.sk .gal .tile{background:none;box-shadow:none;border-radius:6px}
+html.sk .tile.cut:hover{background:repeating-conic-gradient(#fff 0 25%,#f0f1f4 0 50%) 0 0/14px 14px}
+/* 화면에 붙어 다니는 것들은 윗장 안쪽에 맞춘다 */
+html.sk .statusbar{left:var(--pl);right:var(--pr);bottom:var(--pb);background:#fff;-webkit-backdrop-filter:none;backdrop-filter:none;border-top:1px solid rgb(60 60 67/.1);border-radius:0 0 10px 6px}
+html.sk .lb,html.sk .swap,html.sk #smSplash{left:var(--pl);top:var(--pt);right:var(--pr);bottom:var(--pb);border-radius:var(--rad);overflow:hidden}
+html.sk .tour{left:var(--pl);top:var(--pt);right:var(--pr);bottom:var(--pb);clip-path:inset(0 round 6px 10px 10px 6px)}
+html.sk #toast{left:var(--mid);bottom:calc(var(--pb) + 64px);z-index:74}
+html.sk .selbar{left:var(--mid);bottom:calc(var(--pb) + 60px);z-index:74}
+html.sk .vecov{left:var(--mid)}
+html.sk .tour{z-index:90}
+@media(max-width:940px){html.sk .sk-marks{display:none}html.sk{--mr:14px}html.sk .gnb .gseg{display:flex}html.sk .gnb{grid-template-columns:auto 1fr auto;grid-template-areas:"nav logo right"}}
+/* 맨 위 줄(끌기 자리) 위를 덮는 것들은 눌려야 한다 */
+html.sk .lb,html.sk .swap,html.sk #smSplash,html.sk .tour .spot,html.sk .tour .tip,html.sk .vecov,html.sk #toast,html.sk .selbar,html.sk .menu{-webkit-app-region:no-drag}

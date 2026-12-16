@@ -1,0 +1,94 @@
+/* Stock Mate 업데이트 갈아 끼우기 (켜질 때 맨 먼저 한 번 돈다. 바깥 통신 없음, 파일만 다룬다)
+   받아 둔 새 버전(기록 폴더\update\pending.json)이 있으면 프로그램 폴더에 갈아 끼운다.
+   갈아 끼우기 전에 옛 파일을 따로 두고, 새 버전이 두 번 연달아 제대로 켜지지 않으면 옛 파일로 되돌린다.
+   받는 일(서버에서 확인·내려받기·검사)은 update.mjs 가 한다. */
+'use strict';
+const fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
+const APP = __dirname;
+const readJ = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^﻿/, '')) || {}; } catch { return {}; } };
+const writeJ = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); const t = f + '.' + process.pid + '.tmp'; fs.writeFileSync(t, JSON.stringify(v, null, 1)); fs.renameSync(t, f); };
+const rm = f => { try { fs.rmSync(f, { recursive: true, force: true }); } catch { } };
+function dataDir() {
+  const cfg = readJ(path.join(APP, 'config.json'));
+  return process.env.SM_DATA || cfg.data || (process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'StockMate') : path.join(os.homedir(), '.stockmate'));
+}
+const U = (...a) => path.join(dataDir(), 'update', ...a);
+const version = () => String(readJ(path.join(APP, 'version.json')).version || '0.0.0');
+const okVer = v => typeof v === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(v);
+const cmp = (a, b) => { const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number); for (let i = 0; i < 3; i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d < 0 ? -1 : 1; } return 0; };
+/* 업데이트가 손댈 수 있는 파일: 프로그램 폴더 안의 평범한 상대 경로만. 창 엔진·Python·설치 때 적어 둔 설정은 건드리지 않는다 */
+const KEEP = ['runtime/', 'python/', 'node/', 'data/', 'node_modules/'], KEEP1 = ['config.json', 'shell/shell.json'];
+function okRel(p) {
+  if (typeof p !== 'string' || !p || p.length > 180 || !/^[A-Za-z0-9_.\- ]+(\/[A-Za-z0-9_.\- ]+)*$/.test(p)) return false;
+  if (p.split('/').some(s => s === '.' || s === '..' || /[. ]$/.test(s) || /^ /.test(s))) return false;
+  const l = p.toLowerCase(); return !KEEP.some(k => l.startsWith(k)) && !KEEP1.includes(l);
+}
+const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const note = (...a) => { try { fs.mkdirSync(U(), { recursive: true }); fs.appendFileSync(U('log.txt'), new Date().toISOString() + ' ' + a.join(' ') + '\n'); } catch { } };
+const state = () => { const s = readJ(U('state.json')); if (!Array.isArray(s.bad)) s.bad = []; if (!s.fail || typeof s.fail !== 'object') s.fail = {}; return s; };
+/* 프로그램이 이미 켜져 있으면(서버가 살아 있으면) 파일을 건드리지 않는다 */
+function running() { const p = Number(readJ(path.join(dataDir(), 'server.pid')).pid); if (!p || p === process.pid) return false; try { process.kill(p, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; } }
+function walk(dir, base = '') { const out = []; let list = []; try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; } for (const e of list) { const rel = base ? base + '/' + e.name : e.name; if (e.isDirectory()) out.push(...walk(path.join(dir, e.name), rel)); else if (e.isFile()) out.push(rel); } return out; }
+const put = (from, rel) => { const to = path.join(APP, rel); fs.mkdirSync(path.dirname(to), { recursive: true }); const t = to + '.smnew'; fs.copyFileSync(from, t); fs.renameSync(t, to); };
+
+function rollback(t, why) {
+  const back = t && t.backup && path.resolve(t.backup).startsWith(path.resolve(U('backup')) + path.sep) ? t.backup : '';
+  if (back && fs.existsSync(back)) {
+    for (const rel of walk(back)) { if (okRel(rel)) { try { put(path.join(back, rel), rel); } catch (e) { note('되돌리기 실패', rel, String(e && e.message || e)); } } }
+    for (const rel of (t.added || [])) { if (okRel(rel)) rm(path.join(APP, rel)); }
+  }
+  const s = state(); if (okVer(t.version) && !s.bad.includes(t.version)) s.bad.push(t.version); s.bad = s.bad.slice(-20); try { writeJ(U('state.json'), s); } catch { }
+  try { writeJ(U('last.json'), { rolledBack: t.version, to: version(), at: new Date().toISOString(), why: why || '' }); } catch { }
+  rm(U('trial.json')); rm(U('applying.json')); rm(U('pending.json')); rm(U('staged'));
+  note('되돌림', String(t.version), '→', version(), why || '');
+  return { rolledBack: t.version };
+}
+
+function apply(pend) {
+  const cur = version(), ver = pend.version, stage = U('staged', String(ver));
+  const drop = () => { rm(U('pending.json')); rm(U('staged')); };
+  if (!okVer(ver) || cmp(ver, cur) <= 0 || state().bad.includes(ver) || !Array.isArray(pend.files) || pend.files.length > 3000) { drop(); return {}; }
+  const files = pend.files, gone = (Array.isArray(pend.remove) ? pend.remove : []).filter(okRel).slice(0, 500);
+  for (const f of files) { if (!f || !okRel(f.p) || !/^[0-9a-f]{64}$/.test(String(f.h))) { drop(); note('목록이 이상해서 버림', ver); return {}; } }
+  for (const f of files) { const s = path.join(stage, f.p); if (!fs.existsSync(s) || sha(s) !== f.h) { drop(); note('받아 둔 파일이 달라서 버림', ver, f.p); return {}; } }
+  const backup = U('backup', cur + '-' + Date.now()), added = [];
+  const failed = () => { const s = state(); s.bad = s.bad.filter(x => x !== ver); s.fail[ver] = (s.fail[ver] || 0) + 1; if (s.fail[ver] >= 3) s.bad.push(ver); try { writeJ(U('state.json'), s); } catch { } };   /* 파일이 잠겨 있었을 수 있으니 세 번까지는 다시 받아 본다 */
+  let job;
+  try {
+    for (const rel of [...files.map(f => f.p), ...gone]) { const from = path.join(APP, rel); let st = null; try { st = fs.statSync(from); } catch { } if (st && st.isFile()) { const to = path.join(backup, rel); fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); } else if (!st) added.push(rel); }
+    job = { version: ver, from: cur, backup, added, tries: 0, at: new Date().toISOString() };
+    writeJ(U('applying.json'), job);
+  } catch (e) { note('옛 파일을 따로 두지 못해 그만둠', ver, String(e && e.message || e)); rm(backup); rm(U('applying.json')); drop(); failed(); return { error: String(e && e.message || e) }; }
+  try {
+    for (const f of files.filter(f => f.p !== 'version.json')) put(path.join(stage, f.p), f.p);
+    for (const rel of gone) rm(path.join(APP, rel));
+    const v = files.find(f => f.p === 'version.json'); if (v) put(path.join(stage, v.p), v.p); else writeJ(path.join(APP, 'version.json'), { version: ver });   /* 버전 표시는 맨 끝에 */
+  } catch (e) {
+    note('갈아 끼우다 실패', ver, String(e && e.message || e));
+    rollback({ ...job }, 'apply'); failed();
+    rm(U('last.json')); return { error: String(e && e.message || e) };
+  }
+  writeJ(U('trial.json'), job); rm(U('applying.json'));
+  try { writeJ(U('last.json'), { version: ver, from: cur, at: job.at, notes: Array.isArray(pend.notes) ? pend.notes.slice(0, 12).map(x => String(x).slice(0, 200)) : [] }); } catch { }
+  rm(U('pending.json')); rm(U('staged'));
+  try { const olds = fs.readdirSync(U('backup')).sort((a, b) => Number(a.split('-').pop()) - Number(b.split('-').pop())); for (const o of olds.slice(0, -2)) rm(U('backup', o)); } catch { }
+  note('갈아 끼움', cur, '→', ver, files.length + '개'); return { applied: ver, from: cur };
+}
+
+/* 켜질 때 한 번: 덜 끝난 갈아 끼우기 되돌리기 → 켜지지 않던 새 버전 되돌리기 → 받아 둔 새 버전 갈아 끼우기 */
+function boot() {
+  try {
+    if (running()) return { skipped: 'running' };
+    const half = readJ(U('applying.json')); if (half.version) return rollback(half, 'half');
+    let t = readJ(U('trial.json'));
+    if (t.version && t.version !== version()) { rm(U('trial.json')); note('시험 기간 기록 버림(다시 설치했거나 버전이 다름)', String(t.version), version()); t = {}; }
+    if (t.version) { t.tries = (t.tries || 0) + 1; if (t.tries >= 2) return rollback(t, 'not healthy'); writeJ(U('trial.json'), t); }
+    const pend = readJ(U('pending.json')); return pend.version ? apply(pend) : {};
+  } catch (e) { note('boot', String(e && e.stack || e)); return { error: String(e && e.message || e) }; }
+}
+/* 새 버전이 화면까지 제대로 떴다고 서버가 알려 주면 시험 기간을 끝낸다 */
+function healthy() { try { if (fs.existsSync(U('trial.json'))) { rm(U('trial.json')); note('새 버전 정상', version()); } } catch { } }
+/* 새 버전을 끼운 직후 아예 켜지지 않을 때: 기다리지 않고 바로 되돌린다 */
+function rollbackIfTrial(why) { try { const t = readJ(U('trial.json')); if (!t.version) return false; rollback(t, why || 'start failed'); return true; } catch { return false; } }
+
+module.exports = { boot, healthy, rollbackIfTrial, version, cmp, okVer, okRel, dataDir, state, readJ, writeJ, APP };
