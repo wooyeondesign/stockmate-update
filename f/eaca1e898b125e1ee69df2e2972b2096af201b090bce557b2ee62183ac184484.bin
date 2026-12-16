@@ -1739,7 +1739,7 @@ async function fetchSide(rid,s,st,partial){
     const wantCut=png&&saved[i]&&saved[i].file&&!im.cut;
     if(im.raw&&!wantCut)continue;
     jobs.push((async()=>{
-      if(wantCut){const r=await call({thumb:{root:sroot(run),dir:sdir(run),name:fname(run,s,i),size}},60000);const b=(r.content||[]).find(x=>x.type==='image');
+      if(wantCut){im.cutTry=(im.cutTry||0)+1;let b=null;for(let t=0;t<3&&!b;t++){try{const r=await call({thumb:{root:sroot(run),dir:sdir(run),name:fname(run,s,i),size}},60000);b=(r.content||[]).find(x=>x.type==='image')}catch(e){}if(!b)await sleep(1500)}if(!b&&!im.raw){try{const r2=await call({job:'image',id:s.job,i,size},60000);const b2=(r2.content||[]).find(x=>x.type==='image');if(b2)im.raw=await upload(b64Blob(b2.data,b2.mimeType||'image/webp'))}catch(e){}}
         if(b){im.cut=await upload(b64Blob(b.data,b.mimeType||'image/webp'));if(!im.raw)im.raw=im.cut}im.cutFile=saved[i].file;if(saved[i].lock)im.lock=saved[i].lock}
       else if(!im.raw){const r=await call({job:'image',id:s.job,i,size},60000);const b=(r.content||[]).find(x=>x.type==='image');if(b)im.raw=await upload(b64Blob(b.data,b.mimeType||'image/webp'))}
       if(saved[i]&&saved[i].err)im.cutErr=String(saved[i].err).slice(0,120);
@@ -1752,6 +1752,7 @@ async function fetchSide(rid,s,st,partial){
   return left;
 }
 
+const HT={};let healing=false;window.__smHeal=async()=>{if(!mcp||healing)return 0;healing=true;try{let n=0;for(const run of S.runs.slice(0,12)){if(run.cat!=='png'||!run.save)continue;let ch=false;for(const s of run.sides){if(!s.done)continue;for(let i=0;i<s.imgs.length&&n<24;i++){const im=s.imgs[i];if(!im||!im.raw||im.cut||im.err||im.cutErr||im.del||(HT[run.id+s.key+i]||0)>=3||S.fixing[run.id+s.key+i])continue;HT[run.id+s.key+i]=(HT[run.id+s.key+i]||0)+1;n++;try{const r=await call({thumb:{root:sroot(run),dir:sdir(run),name:fname(run,s,i),size:1024}},60000);const b=(r.content||[]).find(x=>x.type==='image');if(b){im.cut=await upload(b64Blob(b.data,b.mimeType||'image/webp'));ch=true}}catch(e){}}}if(ch){await saveRun(run);renderRun(run.id);if(S.lb&&S.lb.rid===run.id)renderLB()}}return n}finally{healing=false}};
 /* ---------- 고칠 곳 표시 → 다시 그리기 ---------- */
 async function markPins(blob,pins){
   const url=URL.createObjectURL(blob);

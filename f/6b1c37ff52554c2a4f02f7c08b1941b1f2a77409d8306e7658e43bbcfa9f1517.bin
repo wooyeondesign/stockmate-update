@@ -182,3 +182,12 @@ html.smflat .srow:has([data-svin="base"]){display:none}
   const hideSplash = () => { const s = document.getElementById('smSplash'); if (s) { s.classList.add('out'); setTimeout(() => s.remove(), 700); } };
   window.addEventListener('DOMContentLoaded', () => { load().then(() => setTimeout(hideSplash, 650), () => setTimeout(hideSplash, 650)); });
 })();
+
+/* 1.4.8: 누끼 미리보기가 빠진 그림(원본의 마젠타 배경이 보이는 칸)을 켤 때 한 번, 그리고 창으로 돌아올 때 채운다 */
+(() => {
+  let last = 0;
+  const heal = () => { if (Date.now() - last < 60000) return; last = Date.now(); try { window.__smHeal && window.__smHeal().catch(() => { }); } catch { } };
+  window.addEventListener('load', () => setTimeout(heal, 7000));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(heal, 1500); });
+  setInterval(heal, 90000);
+})();
