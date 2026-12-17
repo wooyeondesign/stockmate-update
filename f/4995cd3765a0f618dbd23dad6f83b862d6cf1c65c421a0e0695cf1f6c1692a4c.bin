@@ -7,7 +7,8 @@ let UP = null; try { UP = require(path.join(APP, 'update-apply.cjs')); } catch {
 const ICON = path.join(APP, 'stockmate.ico'), ICON_PNG = path.join(APP, 'ui', 'icon.png');
 const readJ = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; } };
 const CFG = readJ(path.join(__dirname, 'shell.json'));   // 설치할 때 적어 둔 것: node 경로, 포트, (선택) transparent:false
-const DATA = process.env.SM_DATA || (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'StockMate') : path.join(require('os').homedir(), '.stockmate'));
+const MAC = process.platform === 'darwin';
+const DATA = process.env.SM_DATA || (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'StockMate') : MAC ? path.join(require('os').homedir(), 'Library', 'Application Support', 'StockMate') : path.join(require('os').homedir(), '.stockmate'));
 try { app.setPath('userData', path.join(DATA, 'shell')); } catch { }
 try { app.commandLine.appendSwitch('disable-component-update'); app.commandLine.appendSwitch('disable-background-networking'); } catch { }   // 창 엔진이 혼자서 바깥(구글 업데이트 서버)에 접속하지 않게
 const WINF = path.join(DATA, 'shell', 'window.json'); const WS = readJ(WINF);   // 창 크기와 자리는 기록 폴더에
@@ -37,7 +38,7 @@ const prefs = { webPreferences: { preload: path.join(__dirname, 'preload.cjs'), 
 function bigWindow() {
   if (win) return win;
   const b = onScreen(WS.bounds) && WS.bounds.width >= MINW ? WS.bounds : { width: 1440, height: 930 };
-  win = new BrowserWindow({ ...b, minWidth: MINW, minHeight: MINH, frame: false, transparent: CLEAR, hasShadow: !CLEAR, backgroundColor: CLEAR ? '#00000000' : '#dfe3ea', maximizable: false, fullscreenable: false, show: false, icon: fs.existsSync(ICON) ? ICON : ICON_PNG, title: 'Stock Mate', ...prefs });
+  win = new BrowserWindow({ ...b, minWidth: MINW, minHeight: MINH, frame: false, transparent: CLEAR, hasShadow: !CLEAR, backgroundColor: CLEAR ? '#00000000' : '#dfe3ea', maximizable: false, fullscreenable: false, show: false, icon: !MAC && fs.existsSync(ICON) ? ICON : ICON_PNG, title: 'Stock Mate', ...prefs });
   /* 작업 표시줄 아이콘: 실행 파일이 창 엔진(Electron) 것이라 그대로 두면 원자 모양 기본 아이콘이 뜬다. 이 창의 작업 표시줄 단추에 Stock Mate 아이콘과 다시 실행할 명령을 직접 알려 준다 */
   if (process.platform === 'win32' && fs.existsSync(ICON)) { try { win.setIcon(nativeImage.createFromPath(ICON)); } catch { } try { win.setAppDetails({ appId: 'app.stockmate.desktop', appIconPath: ICON, appIconIndex: 0, relaunchCommand: '"' + process.execPath + '"', relaunchDisplayName: 'Stock Mate' }); } catch { } }
   win.removeMenu(); win.loadURL(URL0 + '?shell=1' + (CLEAR ? '' : '&solid=1'));
@@ -50,13 +51,13 @@ function bigWindow() {
 }
 function pocketWindow() {
   if (pocket) return pocket;
-  pocket = new BrowserWindow({ width: PW, height: PH, frame: false, resizable: false, maximizable: false, fullscreenable: false, show: false, skipTaskbar: true, alwaysOnTop: true, transparent: true, hasShadow: false, title: 'Stock Mate 포켓 노트', icon: fs.existsSync(ICON) ? ICON : ICON_PNG, webPreferences: { ...prefs.webPreferences, backgroundThrottling: true } });
+  pocket = new BrowserWindow({ width: PW, height: PH, frame: false, resizable: false, maximizable: false, fullscreenable: false, show: false, skipTaskbar: true, alwaysOnTop: true, transparent: true, hasShadow: false, title: 'Stock Mate 포켓 노트', icon: !MAC && fs.existsSync(ICON) ? ICON : ICON_PNG, webPreferences: { ...prefs.webPreferences, backgroundThrottling: true } });
   pocket.loadURL(URL0 + 'pocket.html');
   pocket.on('close', e => { if (quitting) return; e.preventDefault(); pocket.hide(); });
   pocket.on('closed', () => { pocket = null; });
   return pocket;
 }
-function tellTray() { if (told || !tray || !Notification.isSupported()) return; told = true; try { new Notification({ title: 'Stock Mate', body: '트레이에 있어요. 아이콘을 누르면 포켓 노트가 열려요.', icon: ICON_PNG }).show(); } catch { } }
+function tellTray() { if (told || !tray || !Notification.isSupported()) return; told = true; try { new Notification({ title: 'Stock Mate', body: MAC ? '메뉴 막대에 있어요. 아이콘을 누르면 포켓 노트가 열려요.' : '트레이에 있어요. 아이콘을 누르면 포켓 노트가 열려요.', icon: ICON_PNG }).show(); } catch { } }
 const loaded = (w, fn) => w.webContents.isLoading() ? w.webContents.once('did-finish-load', fn) : fn();
 /* 큰 노트와 포켓 노트는 서로 바꿔 가며 쓴다. 하나를 펴면 다른 하나는 접힌다 */
 function showBig() { if (pocket && pocket.isVisible()) { keepPocketPos(); pocket.hide(); } const w = bigWindow(); loaded(w, () => { if (w.isMinimized()) w.restore(); w.show(); w.focus(); }); }
@@ -100,17 +101,24 @@ if (reboot) { app.relaunch(); app.exit(0); }
 else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => showBig());
+  app.on('activate', () => { if (app.isReady() && !quitting) showBig(); });   // 맥: Dock 아이콘을 누르면 큰 노트
+  if (MAC) app.on('before-quit', e => { if (!quitting) { e.preventDefault(); quit(); } });   // 맥의 Cmd+Q·Dock의 종료: 창 닫기 장치(트레이로 숨기)에 막히지 않게 우리 끝내기 순서로 보낸다
   app.setAppUserModelId('app.stockmate.desktop');
   app.whenReady().then(async () => {
     try { session.defaultSession.setSpellCheckerEnabled(false); session.defaultSession.setSpellCheckerLanguages([]); } catch { }   // 맞춤법 사전을 바깥(구글)에서 받아 오지 않게
     if (!(await startServer())) { if (UP && UP.rollbackIfTrial('server did not start')) { app.relaunch(); return app.exit(0); }   // 방금 끼운 새 버전이 켜지지 않으면 이전 버전으로 되돌리고 다시 켠다
-      dialog.showErrorBox('Stock Mate', '프로그램을 시작하지 못했어요. Node.js가 깔려 있는지 확인하고, 설치 폴더의 Debug.cmd를 실행해 보세요.'); return quit(true); }
+      dialog.showErrorBox('Stock Mate', MAC ? '프로그램을 시작하지 못했어요. 설치 묶음의 "Check-Mac.command"를 실행해 나오는 글을 알려 주세요.' : '프로그램을 시작하지 못했어요. Node.js가 깔려 있는지 확인하고, 설치 폴더의 Debug.cmd를 실행해 보세요.'); return quit(true); }
     // 트레이: 작은 크기 전용으로 그린 아이콘. 윈도우는 .ico 경로를 그대로 줘야 배율(100~250%)에 맞는 장을 고른다(줄여 넣으면 뭉개진다)
     const TRAY_ICO = path.join(APP, 'tray.ico'), TRAY_PNG = path.join(APP, 'ui', 'tray.png');
-    const trayIcon = process.platform === 'win32' && fs.existsSync(TRAY_ICO) ? TRAY_ICO : fs.existsSync(TRAY_PNG) ? nativeImage.createFromPath(TRAY_PNG).resize({ width: 22, height: 22 }) : nativeImage.createFromPath(fs.existsSync(ICON) ? ICON : ICON_PNG).resize({ width: 18, height: 18 });
+    const trayIcon = process.platform === 'win32' && fs.existsSync(TRAY_ICO) ? TRAY_ICO : MAC && fs.existsSync(TRAY_PNG) ? nativeImage.createFromBuffer(fs.readFileSync(TRAY_PNG), { scaleFactor: 2 }) : fs.existsSync(TRAY_PNG) ? nativeImage.createFromPath(TRAY_PNG).resize({ width: 22, height: 22 }) : nativeImage.createFromPath(fs.existsSync(ICON) ? ICON : ICON_PNG).resize({ width: 18, height: 18 });
     try { tray = new Tray(trayIcon); tray.setToolTip('Stock Mate');
-      tray.setContextMenu(Menu.buildFromTemplate([{ label: '큰 노트 펼치기', click: () => showBig() }, { label: '포켓 노트', click: () => showPocket() }, { type: 'separator' }, { label: '끝내기', click: () => quit() }]));
+      const tmenu = Menu.buildFromTemplate([{ label: '큰 노트 펼치기', click: () => showBig() }, { label: '포켓 노트', click: () => showPocket() }, { type: 'separator' }, { label: '끝내기', click: () => quit() }]);
+      if (MAC) tray.on('right-click', () => tray.popUpContextMenu(tmenu)); else tray.setContextMenu(tmenu);   // 맥은 메뉴를 달아 두면 왼쪽 클릭이 메뉴만 연다 → 왼쪽은 포켓 노트, 오른쪽(또는 control+클릭)은 메뉴
       tray.on('click', trayClick); tray.on('double-click', showBig); } catch { }
+    if (MAC) { try { Menu.setApplicationMenu(Menu.buildFromTemplate([   // 맥은 편집 메뉴가 있어야 입력칸에서 복사·붙여넣기 단축키가 먹는다
+      { label: 'Stock Mate', submenu: [{ label: '큰 노트 펼치기', click: () => showBig() }, { label: '포켓 노트', click: () => showPocket() }, { type: 'separator' }, { role: 'hide', label: 'Stock Mate 가리기' }, { role: 'hideOthers', label: '기타 가리기' }, { role: 'unhide', label: '모두 보기' }, { type: 'separator' }, { label: 'Stock Mate 끝내기', accelerator: 'Command+Q', click: () => quit() }] },
+      { label: '편집', submenu: [{ role: 'undo', label: '실행 취소' }, { role: 'redo', label: '실행 복귀' }, { type: 'separator' }, { role: 'cut', label: '오려두기' }, { role: 'copy', label: '복사하기' }, { role: 'paste', label: '붙여넣기' }, { role: 'selectAll', label: '전체 선택' }] },
+      { label: '윈도우', submenu: [{ role: 'minimize', label: '최소화' }, { label: '닫기', accelerator: 'Command+W', click: () => { const w = BrowserWindow.getFocusedWindow(); if (w) w.close(); } }] }])); } catch { } }
     ipcMain.on('sm-win', (e, what) => { const w = BrowserWindow.fromWebContents(e.sender);
       if (what === 'show') return showBig(); if (what === 'pocket') return showPocket(); if (what === 'quit') return quit();
       if (what === 'relaunch') return inBig(STATUS).then(st => { if (!st || !st.busy) relaunch(false); }); if (!w) return;
@@ -161,5 +169,5 @@ else {
     } catch (e) { fs.writeFileSync(process.env.SM_SHOT + '_err.txt', String(e && e.stack || e)); } quit(true); }, Number(process.env.SM_SHOT_MS || 6000));
   });
   app.on('window-all-closed', () => { });
-  app.on('before-quit', () => { quitting = true; try { srv && srv.kill(); } catch { } });
+  app.on('before-quit', e => { if (e.defaultPrevented) return; quitting = true; try { srv && srv.kill(); } catch { } });   // 맥에서 위의 끝내기 순서로 돌려보낸 경우(defaultPrevented)는 그 순서가 끝낸다
 }

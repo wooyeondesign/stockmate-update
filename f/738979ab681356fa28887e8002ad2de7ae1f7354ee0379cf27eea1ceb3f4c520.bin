@@ -18,7 +18,7 @@ import { createUpdater } from './update.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const UPA = createRequire(import.meta.url)('./update-apply.cjs');   /* 받아 둔 새 버전 갈아 끼우기·되돌리기 */
 const VERSION = UPA.version();   /* version.json */
-const WIN = process.platform === 'win32';
+const WIN = process.platform === 'win32', MAC = process.platform === 'darwin';
 const ARGV = process.argv.slice(2);
 
 /* 콘솔 창 없이 돌기: 바로가기는 이 파일을 그냥 실행하고, 여기서 콘솔 없는 자식으로 다시 띄운 뒤 끝낸다 */
@@ -28,7 +28,7 @@ if (WIN && !ARGV.includes('--child') && !ARGV.includes('--visible') && !process.
 }
 
 let CFG = {}; try { CFG = JSON.parse(fs.readFileSync(path.join(HERE, 'config.json'), 'utf8')) || {}; } catch { }
-const DATA = process.env.SM_DATA || CFG.data || (WIN ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'StockMate') : path.join(os.homedir(), '.stockmate'));
+const DATA = process.env.SM_DATA || CFG.data || (WIN ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'StockMate') : MAC ? path.join(os.homedir(), 'Library', 'Application Support', 'StockMate') : path.join(os.homedir(), '.stockmate'));
 const DB_DIR = path.join(DATA, 'db'), BLOB_DIR = path.join(DATA, 'blobs'), UI = path.join(HERE, 'ui');
 for (const d of [DATA, DB_DIR, BLOB_DIR]) fs.mkdirSync(d, { recursive: true });
 /* 디자인 엔진 규칙(seed): 처음 켤 때 저장소에 넣는다. 업데이트로 새 규칙 판이 오면 그 판만 더 넣고,
@@ -81,7 +81,9 @@ const run1 = (cmd, args, ms = 12000) => new Promise(r => { let out = '', done = 
 function findPython(force) {
   if (pyP && !force) return pyP;
   return pyP = (async () => {
-    const cands = [[process.env.PYTHON_BIN], [UCFG.python], [path.join(HERE, 'python', 'python.exe')], WIN ? [path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python310', 'python.exe')] : null, ['python'], ['python3'], WIN ? ['py', '-3'] : null].filter(c => c && c[0]);
+    const cands = [[process.env.PYTHON_BIN], [UCFG.python], [path.join(HERE, 'python', 'python.exe')], [path.join(HERE, 'python', 'bin', 'python3')], WIN ? [path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python310', 'python.exe')] : null,
+      /* 맥: PATH의 python3는 개발자 도구가 없으면 '설치하시겠습니까' 창을 띄우는 빈 껍데기일 수 있어 부르지 않는다. 자리가 정해진 것만 본다 */
+      ...(MAC ? [['/opt/homebrew/bin/python3'], ['/usr/local/bin/python3'], ['/Library/Frameworks/Python.framework/Versions/Current/bin/python3']] : [['python'], ['python3']]), WIN ? ['py', '-3'] : null].filter(c => c && c[0]);
     let bare = '';
     for (const [cmd, ...pre] of cands) { if (path.isAbsolute(cmd) && !fs.existsSync(cmd)) continue;
       const full = await run1(cmd, [...pre, '-c', 'import sys,PIL,numpy;print(sys.executable)']); if (full) { Object.assign(PYI, { ok: true, path: full.split(/\r?\n/).pop(), why: '' }); log('python', PYI.path); return PYI; }
@@ -142,7 +144,7 @@ async function tool(name, args, ms) {
 /* ---------- 글·기획·검수 AI = Codex (ChatGPT 구독, 엔진과 같은 CLI) ---------- */
 const CODEX_BIN = process.env.CODEX_BIN || path.join(process.env.APPDATA || '', 'npm', 'codex.cmd');
 /* Codex가 놓일 수 있는 자리: npm 기본(%APPDATA%\npm) 또는 Node 폴더 바로 아래(npm 설정에 따라) */
-const CODEX_CANDS = [path.join(path.dirname(CODEX_BIN), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(path.dirname(process.execPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), ...(process.env.SM_NPM_PREFIX ? [path.join(process.env.SM_NPM_PREFIX, 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(process.env.SM_NPM_PREFIX, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')] : [])];
+const CODEX_CANDS = [path.join(path.dirname(CODEX_BIN), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(path.dirname(process.execPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), ...(process.env.SM_NPM_PREFIX ? [path.join(process.env.SM_NPM_PREFIX, 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(process.env.SM_NPM_PREFIX, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')] : [])];
 let CODEX_JS = CODEX_CANDS.find(f => fs.existsSync(f)) || CODEX_CANDS[0];
 const codexFind = () => { CODEX_JS = CODEX_CANDS.find(f => fs.existsSync(f)) || CODEX_CANDS[0]; return fs.existsSync(CODEX_JS); };
 /* Codex 준비: 쓰는 사람이 명령 창을 열지 않아도 되게, 프로그램이 npm으로 받아 넣고 ChatGPT 로그인 창을 띄운다 */
@@ -357,7 +359,7 @@ function browserPath() {
 function openWindow(port) {
   if (process.env.SM_NO_WINDOW) return null;
   const url = `http://127.0.0.1:${port}/`, exe = browserPath();
-  if (!exe) { log('no browser: open in default'); if (WIN) spawn('cmd', ['/c', 'start', '', url], { windowsHide: true, detached: true, stdio: 'ignore' }).unref(); return null; }
+  if (!exe) { log('no browser: open in default'); if (WIN) spawn('cmd', ['/c', 'start', '', url], { windowsHide: true, detached: true, stdio: 'ignore' }).unref(); else if (MAC) spawn('open', [url], { detached: true, stdio: 'ignore' }).unref(); return null; }
   const w = CFG.window || {};
   const ch = spawn(exe, [`--app=${url}`, `--user-data-dir=${path.join(DATA, 'shell')}`, `--window-size=${w.width || 1480},${w.height || 940}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode', '--disable-features=Translate,msEdgeTranslate,msHubApps,msEdgeSidebarV2'], { detached: false, stdio: 'ignore', windowsHide: false });
   hadWindow = true; log('window', exe);

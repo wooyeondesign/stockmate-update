@@ -1225,7 +1225,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,[tabindex]:focus-v
         </div>
         <div class="herotx"><b>아직 만든 세트가 없어요.</b><p>위 입력창에 종류를 고르고 한 줄 적어 보세요.<br>디자인 엔진이 장면을 짜고 그려요.</p></div>
       </div>
-      <div id="runs"></div>
+      <div id="runs"></div><nav id="rpager" hidden aria-label="작업 스택 쪽 넘기기"></nav><style>#runs{scroll-margin-top:130px}#rpager{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:6px;margin:22px 0 6px}#rpager[hidden]{display:none}#rpager .rpg{min-width:36px;height:36px;padding:0 11px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);font-family:inherit;font-size:14px;font-weight:500;cursor:pointer}#rpager .rpg:hover:not(:disabled):not(.on){background:var(--card)}#rpager .rpg.on{background:#007AFF;border-color:#007AFF;color:#fff;font-weight:600;cursor:default}#rpager .rpg:disabled{opacity:.35;cursor:default}#rpager .rpg:focus-visible{outline:2px solid #007AFF;outline-offset:2px}#rpager .rgap{color:var(--mute2);padding:0 2px}#rpager .rinfo{flex-basis:100%;text-align:center;color:var(--mute2);font-size:12.5px;margin-top:6px}</style>
     </section>
   </div>
 </section>
@@ -1461,7 +1461,7 @@ async function make(ev){
     refIds:[...(ms?(ms.refIds||[]).slice(0,3):[]),...userRefs].slice(0,4),
     my:ms?{id:ms.id,name:ms.name,ko:ms.summary||'',en:ms.en||'',kind:ms.kind||'illust'}:null};
   const btn=$('#goBtn');btn.disabled=true;btn.querySelector('span').textContent='기획하는 중';
-  S.runs.unshift(run);S.busy[run.id]='Mate가 문장을 읽고 그림체와 장면을 짜는 중이에요';S.lock[run.id]=1;renderRuns();
+  S.rpage=0;S.runs.unshift(run);S.busy[run.id]='Mate가 문장을 읽고 그림체와 장면을 짜는 중이에요';S.lock[run.id]=1;renderRuns();
   setTimeout(()=>document.getElementById('run-'+run.id)?.scrollIntoView({behavior:RM?'auto':'smooth',block:'center'}),60);
   try{
     const vA=cur(),vB=mode==='ver'?cand():null;
@@ -2350,8 +2350,19 @@ function morph(a,b){
 }
 function morphHtml(box,html){const t=document.createElement('template');t.innerHTML=html;const nb=document.createElement(box.tagName);nb.append(t.content);
   const ac=[...box.childNodes],bc=[...nb.childNodes];for(let i=0;i<bc.length;i++){if(i<ac.length)morph(ac[i],bc[i]);else box.appendChild(bc[i])}for(let i=bc.length;i<ac.length;i++)ac[i].remove()}
+function rpp(){return 8}
+function rpages(){return Math.max(1,Math.ceil(S.runs.length/rpp()))}
+function runsPage(){S.rpage=Math.min(Math.max(0,S.rpage|0),rpages()-1);return S.runs.slice(S.rpage*rpp(),S.rpage*rpp()+rpp())}
+function pageOfRun(rid){const i=S.runs.findIndex(r=>r.id===rid);return i<0?0:Math.floor(i/rpp())}
+function renderPager(){const el=document.getElementById('rpager');if(!el)return;const n=rpages(),p=S.rpage|0;if(n<2){el.hidden=true;el.innerHTML='';el.__h='';return}
+  const nums=[];const add=k=>{if(k>=0&&k<n&&!nums.includes(k))nums.push(k)};add(0);for(let k=p-2;k<=p+2;k++)add(k);add(n-1);nums.sort((a,b)=>a-b);
+  let h='',prev=-1;for(const k of nums){if(k-prev>1)h+='<span class="rgap" aria-hidden="true">…</span>';h+=`<button type="button" class="rpg${k===p?' on':''}" data-rpage="${k}"${k===p?' aria-current="page"':''} aria-label="${k+1}쪽">${k+1}</button>`;prev=k}
+  const a=p*rpp()+1,b=Math.min(S.runs.length,(p+1)*rpp());
+  const html=`<button type="button" class="rpg" data-rpage="${p-1}"${p<1?' disabled':''}>이전</button>${h}<button type="button" class="rpg" data-rpage="${p+1}"${p>=n-1?' disabled':''}>다음</button><span class="rinfo">${S.runs.length}개 세트 중 ${a}–${b}번째${p===n-1?' · 처음 만든 세트까지 왔어요':''}</span>`;
+  if(el.__h!==html){el.innerHTML=html;el.__h=html}el.hidden=false}
+document.addEventListener('click',e=>{const b=e.target.closest&&e.target.closest('#rpager [data-rpage]');if(!b||b.disabled||b.classList.contains('on'))return;S.rpage=+b.dataset.rpage;const box=document.getElementById('runs');box.innerHTML='';renderRuns();box.scrollIntoView({behavior:'auto',block:'start'})});
 function renderRuns(){
-  const box=$('#runs');const list=S.runs.slice(0,8);
+  const box=$('#runs');const list=runsPage();renderPager();
   $('#rcount').textContent=S.runs.length?`${S.runs.length}개 세트`:'';
   $('#hero').hidden=!!list.length;
   if(!list.length){box.innerHTML=S.loaded.runs?'':`<div class="empty">불러오는 중이에요.</div>`;renderNow();return}
@@ -2360,7 +2371,7 @@ function renderRuns(){
 }
 function renderRun(rid){
   const el=document.getElementById('run-'+rid),run=getRun(rid);
-  if(!el||!run){if(S.tab==='make')renderRuns();return}
+  if(!el||!run){if(S.tab==='make'&&(!run||runsPage().includes(run)))renderRuns();return}
   if(el.contains(document.activeElement)&&/TEXTAREA|INPUT/.test(document.activeElement.tagName)){el.dataset.stale='1';return}
   const t=document.createElement('template');t.innerHTML=runHtml(run).trim();const nb=t.content.firstElementChild;if(nb)morph(el,nb);else el.outerHTML=runHtml(run);
   renderNow();
@@ -2497,7 +2508,7 @@ const selParse=sk=>{const [rid,key,i]=String(sk).split('|');const run=getRun(rid
 const selItems=()=>[...S.sel].map(selParse).filter(Boolean);
 function selVisible(){
   if(S.tab==='gallery'){const shown=galItems();return shown.slice(0,240).map(x=>x.r.id+'|'+x.s.key+'|'+x.i)}
-  const out=[];S.runs.slice(0,8).forEach(run=>run.order.forEach(key=>{const s=run.sides.find(x=>x.key===key);if(s)s.imgs.forEach((im,i)=>{if(im&&(im.raw||im.cut)&&!im.del)out.push(run.id+'|'+key+'|'+i)})}));return out;
+  const out=[];runsPage().forEach(run=>run.order.forEach(key=>{const s=run.sides.find(x=>x.key===key);if(s)s.imgs.forEach((im,i)=>{if(im&&(im.raw||im.cut)&&!im.del)out.push(run.id+'|'+key+'|'+i)})}));return out;
 }
 function selPaint(){
   document.querySelectorAll('.tile .selbox').forEach(b=>{const on=S.sel.has(b.dataset.sel);b.setAttribute('aria-pressed',on);b.setAttribute('aria-label',on?'선택 풀기':'선택');b.parentElement.classList.toggle('sel',on)});
@@ -2744,7 +2755,7 @@ $('#maker').addEventListener('submit',make);
 $('#myBtn').addEventListener('click',e=>{e.stopPropagation();openMenu('my',$('#myBtn'))});
 $('#nBtn').addEventListener('click',e=>{e.stopPropagation();openMenu('n',$('#nBtn'))});
 $('#guideBtn').addEventListener('click',()=>{closeLB();tourStart(0)});
-$('#jobsPill').addEventListener('click',()=>{const r=S.runs.find(runOn)||S.runs.find(runWait)||S.runs[0];if(S.tab!=='make')setTab('make');if(r)setTimeout(()=>{const el=document.getElementById('run-'+r.id);el&&el.scrollIntoView({behavior:'smooth',block:'start'})},60)});
+$('#jobsPill').addEventListener('click',()=>{const r=S.runs.find(runOn)||S.runs.find(runWait)||S.runs[0];if(S.tab!=='make')setTab('make');if(r&&pageOfRun(r.id)!==(S.rpage|0)){S.rpage=pageOfRun(r.id);document.getElementById('runs').innerHTML='';renderRuns()}if(r)setTimeout(()=>{const el=document.getElementById('run-'+r.id);el&&el.scrollIntoView({behavior:'smooth',block:'start'})},60)});
 $('#saveBtn').addEventListener('click',e=>{e.stopPropagation();openMenu('save',$('#saveBtn'))});
 $('#cats').addEventListener('click',e=>{const b=e.target.closest('[data-cat]');if(!b)return;S.cat=b.dataset.cat;remember('sm-cat',S.cat);renderChatbar()});
 $('#nMinus').addEventListener('click',()=>{S.nTouched=true;setN(S.n-1,true)});
@@ -3068,7 +3079,7 @@ requestAnimationFrame(()=>requestAnimationFrame(()=>$('#hero').classList.add('re
     const keep=S.runs.filter(r=>!GONE.has(r.id)&&!fresh.some(f=>f.id===r.id)&&(S.busy[r.id]||S.polling[r.id]||S.lock[r.id]));
     S.runs=[...keep,...fresh.map(f=>{const loc=S.runs.find(r=>r.id===f.id);return (S.polling[f.id]||S.lock[f.id]||S.packBusy[f.id])&&loc?loc:f})].sort((a,b)=>String(b.at).localeCompare(String(a.at)));
     S.loaded.runs=true;
-    if(S.tab==='make'){const box=$('#runs');if(box.contains(document.activeElement)&&/TEXTAREA|INPUT/.test(document.activeElement.tagName))S.runs.slice(0,8).forEach(r=>renderRun(r.id));else renderRuns()}else renderAll();
+    if(S.tab==='make'){const box=$('#runs');if(box.contains(document.activeElement)&&/TEXTAREA|INPUT/.test(document.activeElement.tagName)){runsPage().forEach(r=>renderRun(r.id));renderPager()}else renderRuns()}else renderAll();
   },()=>{S.loaded.runs=true;renderAll()});
 })();
 }

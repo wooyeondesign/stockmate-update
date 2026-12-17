@@ -10,7 +10,7 @@ const writeJ = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); c
 const rm = f => { try { fs.rmSync(f, { recursive: true, force: true }); } catch { } };
 function dataDir() {
   const cfg = readJ(path.join(APP, 'config.json'));
-  return process.env.SM_DATA || cfg.data || (process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'StockMate') : path.join(os.homedir(), '.stockmate'));
+  return process.env.SM_DATA || cfg.data || (process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'StockMate') : process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support', 'StockMate') : path.join(os.homedir(), '.stockmate'));
 }
 const U = (...a) => path.join(dataDir(), 'update', ...a);
 const version = () => String(readJ(path.join(APP, 'version.json')).version || '0.0.0');
