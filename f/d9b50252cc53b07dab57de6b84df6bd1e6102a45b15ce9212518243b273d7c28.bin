@@ -197,7 +197,7 @@ Aspect ratio / framing: ${SIZE_HINT[ratio] || ratio}.
 ${qNote}${refNote}Do not run shell commands. Do not write any files yourself — just generate the image(s). Reply with one short line when done.
 
 Image description:
-${String(prompt).slice(0, 6000)}${bgNote}`;
+${String(prompt).slice(0, 14000)}${bgNote}`;   /* 2026-12-17 6000 → 14000: 세트 규칙이 길어져 한 장 다시 그리기의 '고칠 내용'이 잘려 나갔다 */
   if (engine === 'gemini') return generateGemini({ prompt, ratio, list, count, reference_images, bgNote, model });
   ACTIVE++; let r; try { r = await runCodex(ask, reference_images); } finally { ACTIVE--; }
   const tid = ((r.out || '').match(/"thread_id"\s*:\s*"([^"]+)"/) || [])[1];
