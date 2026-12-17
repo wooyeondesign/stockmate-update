@@ -2279,7 +2279,7 @@ function openMenu(kind,anchor){
   host.dataset.kind=kind;
   if(kind==='my')host.innerHTML=`<div class="menu" role="menu"><button role="menuitemradio" aria-checked="${!S.my}" data-my="">${avHtml(null)}<span>Mate가 골라요<small>문장을 읽고 가장 잘 팔릴 그림체로</small></span></button>${S.mystyles.map(m=>`<button role="menuitemradio" aria-checked="${S.my===m.id}" data-my="${esc(m.id)}">${avHtml(m)}<span>${esc(m.name)}<small>${esc(m.summary||'')}</small></span></button>`).join('')}<button data-teach="1"><span class="av add">+</span><span>내 그림체 가르치기<small>가진 스톡 6~12장으로</small></span></button></div>`;
   else if(kind==='save')host.innerHTML=saveMenuHtml();
-  else host.innerHTML=`<div class="menu" role="menu" style="min-width:0"><div class="nums">${[1,4,8,12,20,30,40].map(n=>`<button role="menuitemradio" aria-checked="${S.n===n}" data-n="${n}">${n}장</button>`).join('')}</div></div>`;
+  else host.innerHTML=`<div class="menu" role="menu" style="min-width:0"><div class="nums">${[1,4,8,10,20,30,40].map(n=>`<button role="menuitemradio" aria-checked="${S.n===n}" data-n="${n}">${n}장</button>`).join('')}</div></div>`;
   placeMenu(host.querySelector('.menu'),anchor);
   (kind==='my'?$('#myBtn'):kind==='save'?$('#saveBtn'):$('#nBtn')).setAttribute('aria-expanded','true');
 }
