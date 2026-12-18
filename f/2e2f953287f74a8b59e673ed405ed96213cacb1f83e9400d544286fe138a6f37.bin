@@ -2,6 +2,7 @@
 // ChatGPT 구독으로 로그인된 Codex CLI의 이미지 생성 기능을 '디자인' 작업실이 host:codex-image 로 부릅니다.
 // - generate_image : 프롬프트(+참고 이미지)로 이미지를 만들어 base64로 돌려줌
 // 만든 이미지는 Codex가 ~/.codex/generated_images 에 저장한 것을 그대로 읽어 옵니다.
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -243,7 +244,7 @@ function saveOnly({ dir, name, data, root, append, part, done }) {
   return { file: full, folder, bytes: fs.statSync(part && !done ? target : full).size, done: !part || !!done };
 }
 const PY = process.env.PYTHON_BIN || path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python310', 'python.exe');
-const PROC = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'process_png.py');
+const PROC = path.join(path.dirname(fileURLToPath(import.meta.url)), 'process_png.py');   /* fileURLToPath: 설치 폴더에 띄어쓰기·한글이 있어도(맥의 Application Support, 한글 사용자 이름) 진짜 경로가 나온다. URL.pathname은 %20처럼 바뀐 글자를 준다 */
 function processSave(srcFile, { root, dir, name, size, holes, fill, bake, lock }) {
   const folder = safeDir(dir, root), file = clean(name).replace(/[\/]/g, '_') || `image_${Date.now()}.png`;
   fs.mkdirSync(folder, { recursive: true });

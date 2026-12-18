@@ -35,6 +35,25 @@ corners = [px[0, 0], px[W - 1, 0], px[0, H - 1], px[W - 1, H - 1]]
 already = all(c[3] < 20 for c in corners)  # 이미 배경이 투명한 그림(다시 정리할 때) → 흰색 기준으로 안쪽 구멍만 처리
 # 배경 키 색 (2026-11-09): 흰색으로 채우는 시리즈는 Codex가 배경을 마젠타 #FF00FF로 그림 → 배경과 모든 빈틈(그네 안, 팔과 몸 사이)을 한 번에 투명하게.
 #   흰 피부·옷은 그대로. 예전 '빈틈만 초록' 방식(#00FF00)도 같이 지움. 팔레트의 일반 초록·분홍은 건드리지 않음(아주 진한 키 색만)
+# 2026-12-18 "배경 안 지워지는 케이스": Codex가 키 색을 정확한 #FF00FF가 아니라 진분홍·보라 쪽으로 칠하면 위의 고정 범위를 벗어나 배경이 통째로 남았다.
+#   → 그림 테두리(바깥 1.5% 띠)에서 실제 배경색을 재고, 그 색이 '키 색다운'(아주 진하고, 분홍~보라이거나 형광 초록) 한 가지 색이면 그 색 둘레도 함께 지운다.
+#   테두리가 흰색·연한 색·여러 색이면 예전 규칙만 쓴다(팔레트의 분홍·보라 그림을 건드리지 않게, 테두리 85% 이상이 그 색일 때만).
+_bk = None
+if not already:
+    _bw = max(2, round(min(W, H) * 0.015)); _st = max(1, min(W, H) // 400); _smp = []
+    for y0 in range(0, H, _st):
+        for x0 in (list(range(0, W, _st)) if (y0 < _bw or y0 >= H - _bw) else list(range(0, _bw, _st)) + list(range(W - _bw, W, _st))):
+            c0 = px[x0, y0]
+            if c0[3] > 200:
+                _smp.append(c0[:3])
+    if len(_smp) > 200:
+        _med = tuple(sorted(c[k] for c in _smp)[len(_smp) // 2] for k in range(3))
+        _near = sum(1 for c in _smp if abs(c[0] - _med[0]) + abs(c[1] - _med[1]) + abs(c[2] - _med[2]) < 60)
+        _r, _g, _b = _med
+        _mag = min(_r, _b) - _g > 80 and _r > 140 and _b > 110          # 마젠타·진분홍·보라 쪽(초록 성분이 훨씬 낮다)
+        _grn = _g - max(_r, _b) > 90 and _g > 170                        # 형광 초록 쪽
+        if _near >= len(_smp) * 0.85 and (_mag or _grn):
+            _bk = _med
 keyed = 0
 for y0 in range(H):
     for x0 in range(W):
@@ -42,7 +61,7 @@ for y0 in range(H):
         if c0[3] == 0:
             continue
         r0, g0, b0 = c0[0], c0[1], c0[2]
-        if (r0 > 170 and b0 > 170 and g0 < 110 and min(r0, b0) - g0 > 100) or (g0 > 200 and r0 < 100 and b0 < 100):
+        if (r0 > 170 and b0 > 170 and g0 < 110 and min(r0, b0) - g0 > 100) or (g0 > 200 and r0 < 100 and b0 < 100) or (_bk is not None and abs(r0 - _bk[0]) + abs(g0 - _bk[1]) + abs(b0 - _bk[2]) < 70):
             px[x0, y0] = (r0, g0, b0, 0)
             keyed += 1
 keyed = keyed > W * H * 0.01

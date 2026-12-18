@@ -72,16 +72,19 @@
   /* 만든 사람 화면(config.json의 "dev": true)에서만 프롬프트 보기와 엔진 규칙 화면을 연다. 구매자 화면에는 규칙이 보이지 않는다 */
   window.__smDev = window.__smInfo.dev === true;
   window.addEventListener('DOMContentLoaded', () => { document.querySelectorAll('[data-smdev]').forEach(n => { if (window.__smDev) n.hidden = false; else n.remove(); }); if (!window.__smDev) document.querySelectorAll('[data-tab="engine"]').forEach(n => n.remove()); });
-  /* 실사 비율 고르기(2026-12-16 "실사 만들땐 비율 고를 수 있게 드롭다운도"): 종류가 실사일 때만 장수 옆에 보인다. '자동'이면 Mate가 쓰임에 맞춰 고른다 */
-  window.__smRatio = () => { let v = ''; try { v = localStorage.getItem('sm-ratio') || ''; } catch { } return /^(1:1|4:5|3:4|16:9|9:16)$/.test(v) ? v : ''; };
+  /* 비율 고르기(2026-12-16 실사부터, 12-18 "일러스트/실사의 비율 선택 드롭다운"): 일러스트·실사·배경일 때 장수 옆에 보인다. 종류마다 따로 기억한다. '자동'이면 Mate가 쓰임에 맞춰 고른다. 투명 PNG는 요소라서 고르지 않는다 */
+  const RATIO_OK = /^(1:1|4:5|3:4|16:9|9:16)$/, RATIO_CATS = ['photo', 'illust', 'bg'];
+  try { const old = localStorage.getItem('sm-ratio'); if (old && !localStorage.getItem('sm-ratio-photo')) localStorage.setItem('sm-ratio-photo', old); if (old !== null) localStorage.removeItem('sm-ratio'); } catch { }
+  window.__smRatio = cat => { if (!RATIO_CATS.includes(cat)) return ''; let v = ''; try { v = localStorage.getItem('sm-ratio-' + cat) || ''; } catch { } return RATIO_OK.test(v) ? v : ''; };
   window.addEventListener('DOMContentLoaded', () => { const cnt = document.querySelector('.cnt'), cats = document.getElementById('cats'); if (!cnt || !cats) return;
+    const catNow = () => { const c = cats.querySelector('[aria-checked="true"]'); return c ? c.dataset.cat : ''; };
     const box = document.createElement('div'); box.className = 'cnt smratio'; box.id = 'smRatioBox'; box.hidden = true;
-    const sel = document.createElement('select'); sel.id = 'smRatio'; sel.setAttribute('aria-label', '실사 비율'); sel.title = '실사 비율';
-    for (const [v, t] of [['', '비율 자동'], ['4:5', '4:5 세로 · 피드'], ['1:1', '1:1 정사각'], ['3:4', '3:4 세로 · 상세페이지'], ['16:9', '16:9 가로 · 배너'], ['9:16', '9:16 세로 · 스토리']]) { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); }
-    sel.value = window.__smRatio(); sel.addEventListener('change', () => { try { localStorage.setItem('sm-ratio', sel.value); } catch { } const q = document.getElementById('q'); q && q.dispatchEvent(new Event('input', { bubbles: true })); });
+    const sel = document.createElement('select'); sel.id = 'smRatio'; sel.setAttribute('aria-label', '그림 비율'); sel.title = '그림 비율';
+    for (const [v, t] of [['', '비율 자동'], ['1:1', '1:1 정사각'], ['4:5', '4:5 세로 · 피드'], ['3:4', '3:4 세로 · 상세페이지'], ['16:9', '16:9 가로 · 배너'], ['9:16', '9:16 세로 · 스토리']]) { const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o); }
+    sel.addEventListener('change', () => { const c = catNow(); if (RATIO_CATS.includes(c)) { try { if (sel.value) localStorage.setItem('sm-ratio-' + c, sel.value); else localStorage.removeItem('sm-ratio-' + c); } catch { } } const q = document.getElementById('q'); q && q.dispatchEvent(new Event('input', { bubbles: true })); });
     box.appendChild(sel); cnt.after(box);
     const st = document.createElement('style'); st.textContent = '.smratio{padding:0 4px}.smratio[hidden]{display:none}.smratio select{appearance:none;-webkit-appearance:none;border:0;background:transparent;font:inherit;font-weight:600;color:inherit;height:100%;padding:0 26px 0 12px;cursor:pointer;outline-offset:2px;background-image:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2710%27 height=%276%27%3E%3Cpath d=%27M1 1l4 4 4-4%27 fill=%27none%27 stroke=%27%238e8e93%27 stroke-width=%271.6%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center}'; document.head.appendChild(st);
-    const sync = () => { const c = cats.querySelector('[aria-checked="true"]'); box.hidden = !(c && c.dataset.cat === 'photo'); };
+    const sync = () => { const c = catNow(), on = RATIO_CATS.includes(c); box.hidden = !on; if (on && document.activeElement !== sel) sel.value = window.__smRatio(c); };
     new MutationObserver(sync).observe(cats, { attributes: true, subtree: true, attributeFilter: ['aria-checked'] }); sync(); setTimeout(sync, 800); });
   /* '저장'과 ZIP에 줄 진짜 파일: 투명 PNG는 누끼 저장본, 그 밖에는 세트 폴더의 저장본, 없으면 Codex가 만든 원본 */
   window.__smReal = async (run, s, i, want) => { const im = (s.imgs || [])[i] || {}; const base = String(want || '').replace(/\.[a-z]+$/i, '');
@@ -128,6 +131,7 @@ html.smflat .srow:has([data-svin="base"]){display:none}
     document.body.appendChild(dlg); inp.focus(); inp.select();
   }
   /* 처음 "만들기"를 누를 때 저장 폴더부터 정한다 */
+  window.__smAskFolder = askFolder;   /* 변환기처럼 만들기 밖에서 저장 폴더가 필요할 때 */
   document.addEventListener('submit', e => { if (!e.target || e.target.id !== 'maker' || (window.__smInfo || {}).saveRoot) return; e.preventDefault(); e.stopImmediatePropagation(); askFolder(() => e.target.requestSubmit()); }, true);
   document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('[data-smpick]'); if (!b) return; e.preventDefault(); if (document.querySelector('#now .s1.on')) { const m = document.querySelector('[data-smroot]'); if (m) m.textContent = '그리는 중에는 바꿀 수 없어요. 끝난 뒤에 눌러 주세요.'; return; } askFolder(() => { const m = document.querySelector('[data-smroot]'); if (m) m.textContent = ROOTS.mican; }); }, true);
   /* Python이 없으면 무엇이 안 되고 무엇을 깔아야 하는지 만들기 화면 위에 알려 준다 */
@@ -155,8 +159,22 @@ html.smflat .srow:has([data-svin="base"]){display:none}
   function pyNote() { const py = (window.__smInfo || {}).python, host = document.querySelector('main'); let n = document.getElementById('smPy'); if (!py || py.ok || py.why === 'checking' || !host) { n && n.remove(); return; }
     if (!n) { n = document.createElement('div'); n.id = 'smPy'; n.className = 'smpy'; n.setAttribute('role', 'status'); host.prepend(n); }
     const mod = py.why === 'modules'; n.innerHTML = '<div><b></b><span></span></div><button type="button">다시 확인</button>'; n.querySelector('b').textContent = mod ? 'Python에 Pillow와 numpy가 없어요.' : 'Python이 없어요.';
-    const sp = n.querySelector('span'); sp.append(mod ? '투명 PNG와 SVG를 만들 수 없어요. 명령 프롬프트에 ' : '그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. python.org 에서 Python을 설치한 뒤, 명령 프롬프트에 '); const c = document.createElement('code'); c.textContent = 'python -m pip install pillow numpy'; sp.append(c, ' 를 입력해 주세요.');
+    const sp = n.querySelector('span');
+    if ((window.__smInfo || {}).platform === 'darwin') { n.querySelector('b').textContent = '그림 다듬기 도구(Python)가 준비되지 않았어요.'; sp.append('그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. 설치 묶음의 Install-Mac.command를 한 번 더 실행하면 빠진 것만 다시 받아요.'); }   /* 맥: 설치기가 전용 Python을 넣는다. 받다가 끊겼으면 설치를 다시 돌리면 된다 */
+    else { sp.append(mod ? '투명 PNG와 SVG를 만들 수 없어요. 명령 프롬프트에 ' : '그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. python.org 에서 Python을 설치한 뒤, 명령 프롬프트에 '); const c = document.createElement('code'); c.textContent = 'python -m pip install pillow numpy'; sp.append(c, ' 를 입력해 주세요.'); }
     n.querySelector('button').onclick = async ev => { ev.target.disabled = true; ev.target.textContent = '확인하는 중'; await refreshInfo(true); }; }
+  /* ---- 업데이트 소식(2026-12-18 "릴리즈노트를 설정에… 상단에 공지처럼 몇 줄, 날짜+버전+내용 한 줄"): 설정 맨 위에 최근 세 줄. 내용은 ui/releases.json(버전마다 한 줄, 새 것이 위) ---- */
+  window.addEventListener('DOMContentLoaded', async () => { const host = document.querySelector('#v-settings .wrap'); if (!host) return;
+    let list = []; try { const r = await fetch('/releases.json', { cache: 'no-store' }); if (r.ok) list = await r.json(); } catch { }
+    list = (Array.isArray(list) ? list : []).filter(x => x && x.v && x.t).slice(0, 12); if (!list.length) return;
+    const st = document.createElement('style'); st.textContent = '.smnews{background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 18px;margin:0 0 28px}.smnews .nh{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}.smnews .nh b{font-size:14px;font-weight:600}.smnews .nh span{font-size:12.5px;color:var(--mute2)}.smnews ul{list-style:none;margin:0;padding:0;display:grid;gap:7px}.smnews li{display:grid;grid-template-columns:auto auto 1fr;gap:10px;align-items:baseline;font-size:13.5px;line-height:1.5}.smnews li[hidden]{display:none}.smnews time{color:var(--mute2);font-variant-numeric:tabular-nums;white-space:nowrap}.smnews .v{color:#007AFF;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}.smnews .t{color:var(--ink);min-width:0}.smnews .more{margin-top:10px;border:0;background:none;padding:4px 0;color:#007AFF;font:inherit;font-size:13px;font-weight:500;cursor:pointer}.smnews .more:focus-visible{outline:2px solid #007AFF;outline-offset:2px;border-radius:6px}@media (max-width:560px){.smnews li{grid-template-columns:auto 1fr}.smnews .t{grid-column:1/-1}}'; document.head.appendChild(st);
+    const box = document.createElement('section'); box.className = 'smnews'; box.id = 'smNews'; box.setAttribute('aria-label', '업데이트 소식');
+    const nh = document.createElement('div'); nh.className = 'nh'; const hb = document.createElement('b'); hb.textContent = '업데이트 소식'; const hv = document.createElement('span'); hv.textContent = '지금 버전 ' + ((window.__smInfo || {}).version || ''); nh.append(hb, hv);
+    const ul = document.createElement('ul');
+    list.forEach((x, i) => { const li = document.createElement('li'); if (i >= 3) li.hidden = true; const tm = document.createElement('time'); tm.textContent = String(x.d || ''); if (x.d) tm.dateTime = String(x.d); const v = document.createElement('span'); v.className = 'v'; v.textContent = String(x.v); const t = document.createElement('span'); t.className = 't'; t.textContent = String(x.t); li.append(tm, v, t); ul.appendChild(li); });
+    box.append(nh, ul);
+    if (list.length > 3) { const more = document.createElement('button'); more.type = 'button'; more.className = 'more'; more.textContent = '이전 소식 더 보기'; more.setAttribute('aria-expanded', 'false'); more.onclick = () => { const open = more.getAttribute('aria-expanded') !== 'true'; more.setAttribute('aria-expanded', String(open)); [...ul.children].forEach((li, i) => { if (i >= 3) li.hidden = !open; }); more.textContent = open ? '접기' : '이전 소식 더 보기'; }; box.appendChild(more); }
+    host.prepend(box); });
   /* ---- 업데이트: 새 버전은 프로그램이 알아서 받아 두고 다음에 켤 때 바뀐다. 여기서는 알리기만 한다 ---- */
   let upLast = null, upFast = 0;
   const upWord = u => !u ? '' : u.status === 'checking' ? ' · 새 버전 확인하는 중' : u.status === 'downloading' ? ` · 새 버전(${u.latest}) 받는 중 ${u.done}/${u.total}` : u.status === 'ready' ? ` · 새 버전(${u.latest}) 준비됨, 다음에 켤 때 바뀌어요` : u.status === 'uptodate' ? ' · 최신 버전이에요' : u.status === 'held' ? ` · 새 버전(${u.latest})이 이 PC에서 켜지지 않아 다음 버전을 기다려요` : u.status === 'error' ? ' · ' + (u.error || '확인하지 못했어요') : '';

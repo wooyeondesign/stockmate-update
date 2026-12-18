@@ -304,7 +304,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/codex' && req.method === 'GET') return send(res, 200, await codexState(u.searchParams.get('check') || ''));
       if (p === '/api/update' && req.method === 'GET') return send(res, 200, { ...UPD.state(), shell: !!process.env.SM_NO_WINDOW });
       if (p === '/api/info') { if (u.searchParams.get('recheck')) { const was = PYI.ok; await findPython(true); if (PYI.ok !== was && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } }
-        return send(res, 200, { version: VERSION, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
+        return send(res, 200, { version: VERSION, platform: process.platform, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
       if (p === '/api/file') {   /* 2026-12-16 화면의 '저장'·ZIP이 줄인 미리보기(webp)가 아니라 PC에 저장된 진짜 파일을 주게 한다. 저장 폴더와 Codex 생성 폴더 안의 그림 파일만 */
         const want = path.resolve(String(u.searchParams.get('p') || '')), low = want.toLowerCase();
         const roots = [UCFG.saveRoot, path.join(os.homedir(), '.codex', 'generated_images'), WIN && !UCFG.saveRoot ? 'D:\\미리캔버스' : '', !UCFG.saveRoot ? path.join(os.homedir(), 'Downloads', 'Leewooyeon') : ''].filter(Boolean).map(r => path.resolve(r).toLowerCase() + path.sep);
@@ -319,7 +319,7 @@ const server = http.createServer(async (req, res) => {
       const j = JSON.parse((await body(req)).toString('utf8') || '{}');
       if (p === '/api/config') {   /* 저장 폴더 정하기: 만들 수 있고 쓸 수 있는 폴더만. 바꾸면 그림 엔진을 새 폴더로 다시 켠다 */
         const want = String(j.saveRoot || '').trim().replace(/[\\/]+$/, '');
-        if (!want || !path.isAbsolute(want)) throw Object.assign(new Error('폴더 경로를 처음부터 끝까지 적어 주세요. 예: C:\\Users\\이름\\Pictures\\Stock Mate'), { code: 'bad_path' });
+        if (!want || !path.isAbsolute(want)) throw Object.assign(new Error('폴더 경로를 처음부터 끝까지 적어 주세요. 예: ' + (WIN ? 'C:\\Users\\이름\\Pictures\\Stock Mate' : '/Users/이름/Pictures/Stock Mate')), { code: 'bad_path' });
         try { /* 있는 윗폴더를 찾아 거기서부터 한 칸씩 만든다(없는 드라이브나 특수 폴더에서 recursive가 멈춰 버리는 일을 피함) */
           const todo = []; let cur = want; while (!fs.existsSync(cur)) { const up = path.dirname(cur); if (up === cur || todo.length > 40) throw new Error('no root'); todo.unshift(cur); cur = up; }
           if (!fs.statSync(cur).isDirectory()) throw new Error('not a folder'); for (const d of todo) fs.mkdirSync(d);
