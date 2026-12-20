@@ -9,7 +9,7 @@
     try { window.scrollTo = (...a) => document.body.scrollTo(...a); } catch { }
     /* 표지·종이 묶음·스프링·책갈피는 윗장(body) 밖, 그 위아래에 둔다 */
     const marks = el('nav', 'sk-marks'); marks.setAttribute('aria-label', '책갈피');
-    const names = { make: '만들기', style: '내 그림체', gallery: '컬렉션' }, src = [...document.querySelectorAll('#tabs button[data-tab]')];
+    const names = { make: '만들기', style: '내 그림', gallery: '컬렉션' }, src = [...document.querySelectorAll('#tabs button[data-tab]')];
     for (const s of src) { const b = el('button'); b.type = 'button'; b.dataset.tab = s.dataset.tab; const t = el('span'); t.textContent = names[s.dataset.tab] || s.textContent; b.append(t); b.setAttribute('aria-selected', s.getAttribute('aria-selected')); marks.append(b);
       new MutationObserver(() => b.setAttribute('aria-selected', s.getAttribute('aria-selected'))).observe(s, { attributes: true, attributeFilter: ['aria-selected'] });
       b.addEventListener('click', e => { e.stopPropagation(); s.click(); b.blur(); }); }

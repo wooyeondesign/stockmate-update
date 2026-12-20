@@ -8,6 +8,8 @@ const ICON = path.join(APP, 'stockmate.ico'), ICON_PNG = path.join(APP, 'ui', 'i
 const readJ = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; } };
 const CFG = readJ(path.join(__dirname, 'shell.json'));   // 설치할 때 적어 둔 것: node 경로, 포트, (선택) transparent:false
 const MAC = process.platform === 'darwin';
+/* 윈도우 앱 ID. 12-19 'app.stockmate.desktop' → 'StockMate.App': 작업 표시줄이 옛 ID에 원자 아이콘을 묶어 기억하고 있어서 새 ID로 끊는다(바로가기는 fixLinks가 새 ID로 고친다) */
+const WIN_ID = 'StockMate.App';
 const DATA = process.env.SM_DATA || (process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'StockMate') : MAC ? path.join(require('os').homedir(), 'Library', 'Application Support', 'StockMate') : path.join(require('os').homedir(), '.stockmate'));
 try { app.setPath('userData', path.join(DATA, 'shell')); } catch { }
 try { app.commandLine.appendSwitch('disable-component-update'); app.commandLine.appendSwitch('disable-background-networking'); } catch { }   // 창 엔진이 혼자서 바깥(구글 업데이트 서버)에 접속하지 않게
@@ -40,7 +42,7 @@ function bigWindow() {
   const b = onScreen(WS.bounds) && WS.bounds.width >= MINW ? WS.bounds : { width: 1440, height: 930 };
   win = new BrowserWindow({ ...b, minWidth: MINW, minHeight: MINH, frame: false, transparent: CLEAR, hasShadow: !CLEAR, backgroundColor: CLEAR ? '#00000000' : '#dfe3ea', maximizable: false, fullscreenable: false, show: false, icon: !MAC && fs.existsSync(ICON) ? ICON : ICON_PNG, title: 'Stock Mate', ...prefs });
   /* 작업 표시줄 아이콘: 실행 파일이 창 엔진(Electron) 것이라 그대로 두면 원자 모양 기본 아이콘이 뜬다. 이 창의 작업 표시줄 단추에 Stock Mate 아이콘과 다시 실행할 명령을 직접 알려 준다 */
-  if (process.platform === 'win32' && fs.existsSync(ICON)) { try { win.setIcon(nativeImage.createFromPath(ICON)); } catch { } try { win.setAppDetails({ appId: 'app.stockmate.desktop', appIconPath: ICON, appIconIndex: 0, relaunchCommand: '"' + process.execPath + '"', relaunchDisplayName: 'Stock Mate' }); } catch { } }
+  if (process.platform === 'win32' && fs.existsSync(ICON)) { try { win.setIcon(nativeImage.createFromPath(ICON)); } catch { } try { win.setAppDetails({ appId: WIN_ID, appIconPath: ICON, appIconIndex: 0, relaunchCommand: '"' + process.execPath + '"', relaunchDisplayName: 'Stock Mate' }); } catch { } }
   win.removeMenu(); win.loadURL(URL0 + '?shell=1' + (CLEAR ? '' : '&solid=1'));
   win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
   win.webContents.on('will-navigate', (e, url) => { if (!url.startsWith(URL0)) { e.preventDefault(); if (/^https:\/\//.test(url)) shell.openExternal(url); } });
@@ -48,6 +50,16 @@ function bigWindow() {
   win.on('close', e => { if (quitting) return; e.preventDefault(); win.hide(); tellTray(); });   // 닫기 = 트레이로. 그리던 일은 계속된다
   win.on('closed', () => { win = null; });
   return win;
+}
+/* 바로가기 고치기(2026-12-19 "프로그램 아이콘좀 제발 바꿔줄래"): 윈도우는 앱 ID(app.stockmate.desktop)가 같은 시작 메뉴 바로가기를 찾아 작업 표시줄 아이콘으로 쓴다.
+   설치할 때 만든 바로가기에는 앱 ID가 없어서 실행 파일(Electron)의 원자 아이콘이 떴다. 켤 때마다 이 프로그램을 여는 바로가기만 골라 앱 ID와 아이콘을 넣는다. 다른 바로가기는 건드리지 않는다 */
+function fixLinks() {
+  if (process.platform !== 'win32' || !fs.existsSync(ICON)) return; const ID = WIN_ID, same = (a, b) => !!a && !!b && path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+  let dirs = []; try { dirs = [app.getPath('desktop'), path.join(app.getPath('appData'), 'Microsoft', 'Windows', 'Start Menu', 'Programs'), path.join(app.getPath('appData'), 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar')]; } catch { return; }   // 마지막은 작업 표시줄에 고정한 단추
+  for (const d of dirs) { const lnk = path.join(d, 'Stock Mate.lnk'); if (!fs.existsSync(lnk)) continue;
+    try { const s = shell.readShortcutLink(lnk); if (!same(s.target, process.execPath)) continue;
+      if (s.appUserModelId === ID && same(s.icon, ICON)) continue;
+      shell.writeShortcutLink(lnk, 'update', { appUserModelId: ID, icon: ICON, iconIndex: 0 }); } catch { } }
 }
 function pocketWindow() {
   if (pocket) return pocket;
@@ -103,8 +115,9 @@ else {
   app.on('second-instance', () => showBig());
   app.on('activate', () => { if (app.isReady() && !quitting) showBig(); });   // 맥: Dock 아이콘을 누르면 큰 노트
   if (MAC) app.on('before-quit', e => { if (!quitting) { e.preventDefault(); quit(); } });   // 맥의 Cmd+Q·Dock의 종료: 창 닫기 장치(트레이로 숨기)에 막히지 않게 우리 끝내기 순서로 보낸다
-  app.setAppUserModelId('app.stockmate.desktop');
+  app.setAppUserModelId(WIN_ID);
   app.whenReady().then(async () => {
+    if (process.platform === 'win32') fixLinks();   // 창을 띄우기 전에 바로가기에 앱 ID·아이콘(작업 표시줄 아이콘)
     try { session.defaultSession.setSpellCheckerEnabled(false); session.defaultSession.setSpellCheckerLanguages([]); } catch { }   // 맞춤법 사전을 바깥(구글)에서 받아 오지 않게
     if (!(await startServer())) { if (UP && UP.rollbackIfTrial('server did not start')) { app.relaunch(); return app.exit(0); }   // 방금 끼운 새 버전이 켜지지 않으면 이전 버전으로 되돌리고 다시 켠다
       dialog.showErrorBox('Stock Mate', MAC ? '프로그램을 시작하지 못했어요. 설치 묶음의 "Check-Mac.command"를 실행해 나오는 글을 알려 주세요.' : '프로그램을 시작하지 못했어요. Node.js가 깔려 있는지 확인하고, 설치 폴더의 Debug.cmd를 실행해 보세요.'); return quit(true); }
