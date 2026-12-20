@@ -123,9 +123,9 @@ html.smflat .srow:has([data-svin="base"]){display:none}
     dlg.innerHTML = '<div><h2></h2><p></p><div class="row"><input type="text" spellcheck="false" aria-label="저장 폴더 경로"><button type="button" class="pick">폴더 고르기</button></div><p class="err" role="alert"></p><button type="button" class="ok"></button><button type="button" class="no">나중에</button></div>';
     const [h, d] = [dlg.querySelector('h2'), dlg.querySelector('p')], inp = dlg.querySelector('input'), pick = dlg.querySelector('.pick'), ok = dlg.querySelector('.ok'), no = dlg.querySelector('.no'), err = dlg.querySelector('.err');
     h.textContent = first ? '그림을 어디에 저장할까요?' : '저장 폴더 바꾸기'; d.textContent = first ? '만든 그림은 이 폴더 안에 세트별로 모여요. 나중에 저장 설정에서 바꿀 수 있어요.' : '바꾼 폴더는 다음에 만드는 세트부터 써요. 이미 만든 그림은 옮기지 않아요.';
-    inp.value = info.saveRoot || info.saveSuggest || ''; ok.textContent = first ? '이 폴더로 시작' : '이 폴더로 바꾸기'; if (!sh || !sh.pickFolder) pick.hidden = true;
+    inp.value = info.saveRoot || info.saveSuggest || ''; ok.textContent = first ? '이 폴더로 시작' : '이 폴더로 바꾸기'; const pickF = sh && sh.pickFolder ? sh.pickFolder : info.pickdir ? (st => api('/api/pickdir', { start: st }).then(j => j && j.path).catch(() => null)) : null; if (!pickF) pick.hidden = true;   /* 맥 가벼운 모드는 서버가 맥의 폴더 고르기 창을 띄운다 */
     const close = () => { if (dlg) { dlg.remove(); dlg = null; } };
-    pick.onclick = async () => { const f = await sh.pickFolder(inp.value); if (f) { inp.value = f; err.textContent = ''; } };
+    pick.onclick = async () => { const f = await pickF(inp.value); if (f) { inp.value = f; err.textContent = ''; } };
     ok.onclick = async () => { err.textContent = ''; ok.disabled = true; try { const j = await api('/api/config', { saveRoot: inp.value }); window.__smInfo = { ...window.__smInfo, saveRoot: j.saveRoot, saveFlat: !!j.saveFlat }; setFlat(j.saveFlat); setRoot(j.saveRoot); close(); const q = document.getElementById('q'); q && q.dispatchEvent(new Event('input', { bubbles: true })); then && then(); } catch (e) { err.textContent = (e && e.message) || '저장 폴더를 정하지 못했어요.'; ok.disabled = false; } };
     no.onclick = close; dlg.addEventListener('keydown', e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } if (e.key === 'Enter' && e.target === inp) { e.preventDefault(); ok.click(); } });
     document.body.appendChild(dlg); inp.focus(); inp.select();

@@ -304,7 +304,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/codex' && req.method === 'GET') return send(res, 200, await codexState(u.searchParams.get('check') || ''));
       if (p === '/api/update' && req.method === 'GET') return send(res, 200, { ...UPD.state(), shell: !!process.env.SM_NO_WINDOW });
       if (p === '/api/info') { if (u.searchParams.get('recheck')) { const was = PYI.ok; await findPython(true); if (PYI.ok !== was && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } }
-        return send(res, 200, { version: VERSION, platform: process.platform, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
+        return send(res, 200, { version: VERSION, platform: process.platform, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), pickdir: MAC && !process.env.SM_NO_WINDOW, dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
       if (p === '/api/file') {   /* 2026-12-16 화면의 '저장'·ZIP이 줄인 미리보기(webp)가 아니라 PC에 저장된 진짜 파일을 주게 한다. 저장 폴더와 Codex 생성 폴더 안의 그림 파일만 */
         const want = path.resolve(String(u.searchParams.get('p') || '')), low = want.toLowerCase();
         const roots = [UCFG.saveRoot, path.join(os.homedir(), '.codex', 'generated_images'), WIN && !UCFG.saveRoot ? 'D:\\미리캔버스' : '', !UCFG.saveRoot ? path.join(os.homedir(), 'Downloads', 'Leewooyeon') : ''].filter(Boolean).map(r => path.resolve(r).toLowerCase() + path.sep);
@@ -317,6 +317,11 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'POST') return send(res, 405, { error: { code: 'method', message: 'POST' } });
       if (p === '/api/blob') { const b = await body(req, 40e6); return send(res, 200, blobPut(b, String(req.headers['content-type'] || '').split(';')[0])); }
       const j = JSON.parse((await body(req)).toString('utf8') || '{}');
+      if (p === '/api/pickdir' && req.method === 'POST' && MAC && !process.env.SM_NO_WINDOW) {   /* 맥 가벼운 모드: 브라우저 화면에는 폴더 고르기 창이 없어 맥의 폴더 고르기 창을 대신 띄운다 */
+        const start = String(j.start || ''), def = start && fs.existsSync(start) && fs.statSync(start).isDirectory() ? ` default location (POSIX file ${JSON.stringify(start)})` : '';
+        const r = await new Promise(ok => { let o = ''; const ch = spawn('/usr/bin/osascript', ['-e', 'activate', '-e', `POSIX path of (choose folder with prompt "그림을 저장할 폴더를 골라 주세요"${def})`], { stdio: ['ignore', 'pipe', 'ignore'] }); ch.stdout.on('data', d => o += d); ch.on('error', () => ok('')); ch.on('close', c => ok(c === 0 ? o.trim() : '')); });
+        return send(res, 200, { path: r ? r.replace(/\/+$/, '') || '/' : null });
+      }
       if (p === '/api/config') {   /* 저장 폴더 정하기: 만들 수 있고 쓸 수 있는 폴더만. 바꾸면 그림 엔진을 새 폴더로 다시 켠다 */
         const want = String(j.saveRoot || '').trim().replace(/[\\/]+$/, '');
         if (!want || !path.isAbsolute(want)) throw Object.assign(new Error('폴더 경로를 처음부터 끝까지 적어 주세요. 예: ' + (WIN ? 'C:\\Users\\이름\\Pictures\\Stock Mate' : '/Users/이름/Pictures/Stock Mate')), { code: 'bad_path' });
@@ -353,7 +358,8 @@ const server = http.createServer(async (req, res) => {
 /* ---------- 창: Edge(없으면 Chrome)를 앱 창으로. 창을 닫으면 프로그램도 끝난다 ---------- */
 function browserPath() {
   const pf = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
-  const c = [...pf.map(b => path.join(b, 'Microsoft', 'Edge', 'Application', 'msedge.exe')), ...pf.map(b => path.join(b, 'Google', 'Chrome', 'Application', 'chrome.exe'))];
+  const c = MAC ? ['/Applications', path.join(os.homedir(), 'Applications')].flatMap(b => [path.join(b, 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'), path.join(b, 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge')])   /* 맥 가벼운 모드(macOS 11·12): 크롬·엣지가 있으면 앱 창으로, 없으면 기본 브라우저(사파리) */
+    : [...pf.map(b => path.join(b, 'Microsoft', 'Edge', 'Application', 'msedge.exe')), ...pf.map(b => path.join(b, 'Google', 'Chrome', 'Application', 'chrome.exe'))];
   return CFG.browser || c.find(f => fs.existsSync(f)) || '';
 }
 function openWindow(port) {
@@ -361,7 +367,7 @@ function openWindow(port) {
   const url = `http://127.0.0.1:${port}/`, exe = browserPath();
   if (!exe) { log('no browser: open in default'); if (WIN) spawn('cmd', ['/c', 'start', '', url], { windowsHide: true, detached: true, stdio: 'ignore' }).unref(); else if (MAC) spawn('open', [url], { detached: true, stdio: 'ignore' }).unref(); return null; }
   const w = CFG.window || {};
-  const ch = spawn(exe, [`--app=${url}`, `--user-data-dir=${path.join(DATA, 'shell')}`, `--window-size=${w.width || 1480},${w.height || 940}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode', '--disable-features=Translate,msEdgeTranslate,msHubApps,msEdgeSidebarV2'], { detached: false, stdio: 'ignore', windowsHide: false });
+  const ch = spawn(exe, [`--app=${url}`, `--user-data-dir=${path.join(DATA, MAC ? 'browser' : 'shell')}`, `--window-size=${w.width || 1480},${w.height || 940}`, '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-mode', '--disable-features=Translate,msEdgeTranslate,msHubApps,msEdgeSidebarV2'], { detached: false, stdio: 'ignore', windowsHide: false });
   hadWindow = true; log('window', exe);
   return ch;
 }

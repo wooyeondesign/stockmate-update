@@ -152,8 +152,8 @@ async function geminiOne(text, refs, ratio, model) {
 async function generateGemini({ prompt, ratio, list, count, reference_images, bgNote, model }) {
   if (!geminiKey()) throw new Error('Nano Banana 3가 연결되지 않았어요. Stock Mate 설정에서 키를 연결해 주세요.');
   const m = model || GEM_DEFAULT, out = [];
-  if (list) { for (const it of list) out.push(await geminiOne(`${prompt ? 'Shared direction for the whole set:\n' + String(prompt).slice(0, 9000) + '\n\n' : ''}This image:\n${String(it.prompt || '').slice(0, 2500)}${bgNote}`, reference_images, ratio, m)); }
-  else for (let i = 0; i < count; i++) out.push(await geminiOne(`${String(prompt).slice(0, 9000)}${bgNote}`, reference_images, ratio, m));
+  if (list) { for (const it of list) out.push(await geminiOne(`${prompt ? 'Shared direction for the whole set:\n' + String(prompt).slice(0, 24000) + '\n\n' : ''}This image:\n${String(it.prompt || '').slice(0, 2500)}${bgNote}`, reference_images, ratio, m)); }
+  else for (let i = 0; i < count; i++) out.push(await geminiOne(`${String(prompt).slice(0, 24000)}${bgNote}`, reference_images, ratio, m));
   return out;
 }
 async function engineStatus(o = {}) {
@@ -192,7 +192,7 @@ async function generate({ prompt, ratio = '1:1', n = 1, reference_images = [], i
     ? `Use your built-in image generation tool (not code, not scripts) to create ${count} separate images, one tool call per image, strictly in this order (Image 1 first). Each image: ${SIZE_HINT[ratio] || ratio}.
 ${qNote}${refNote}Do not run shell commands and do not write files yourself. Keep every image in the same consistent style. Reply with one short line when all ${count} are done.
 
-${(prompt ? `Shared direction for all images:\n${String(prompt).slice(0, 9000)}\n\n` : '')}${list.map((it, i) => `Image ${i + 1}:\n${String(it.prompt || '').slice(0, 2500)}`).join('\n\n')}${bgNote}`
+${(prompt ? `Shared direction for all images:\n${String(prompt).slice(0, 24000)}\n\n` : '')}${list.map((it, i) => `Image ${i + 1}:\n${String(it.prompt || '').slice(0, 2500)}`).join('\n\n')}${bgNote}`
     : `Use your built-in image generation tool (not code, not drawing with scripts) to create ${count === 1 ? 'one image' : `${count} separate images`}.
 Aspect ratio / framing: ${SIZE_HINT[ratio] || ratio}.
 ${qNote}${refNote}Do not run shell commands. Do not write any files yourself — just generate the image(s). Reply with one short line when done.

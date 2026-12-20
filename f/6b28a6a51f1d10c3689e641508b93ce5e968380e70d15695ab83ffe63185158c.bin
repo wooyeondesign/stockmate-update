@@ -414,6 +414,10 @@ pre.prompt{white-space:pre-wrap;overflow-wrap:anywhere;font:12.5px/1.6 "Pretenda
 .paled .sw input[type=color]{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;border:0;padding:0}
 .paled .sw .rm{position:absolute;top:-4px;right:2px;width:20px;height:20px;border-radius:50%;border:0;background:#fff;box-shadow:0 1px 4px rgb(0 0 0/.18);font-size:12px;line-height:20px;color:var(--mute);cursor:pointer;padding:0}
 .paled .sw code{font-family:inherit;font-size:11.5px}
+.paled .sw .hexin{width:64px;margin:0 -4px;border:0;border-radius:7px;background:transparent;color:var(--mute);font:500 11.5px/1 inherit;font-family:inherit;text-align:center;padding:5px 0;cursor:text;text-transform:uppercase}
+.paled .sw .hexin:hover{background:rgb(0 122 255/.08);color:#007aff}
+.paled .sw .hexin:focus{outline:0;background:#fff;color:var(--ink,#1d1d1f);box-shadow:0 0 0 2px #007aff}
+.paled .sw .hexin.bad{color:#ff3b30;box-shadow:0 0 0 2px #ff3b30}
 .paled .add{width:44px;height:44px;border-radius:50%;border:1.5px dashed var(--mute3);background:none;color:var(--mute);font-size:20px;cursor:pointer}
 .paled .acts{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .paled .small{margin:0}
@@ -2677,9 +2681,20 @@ const hexN=h=>{h=String(h||'').trim();if(/^#[0-9a-f]{3}$/i.test(h))h='#'+h.slice
 const palImgs=run=>{const L=[];run.sides.forEach(s=>s.imgs.forEach((im,i)=>{if(im&&im.raw&&!im.del&&!im.out)L.push({key:s.key,i})}));return L};
 function lockChip(run){let n=0;const off=new Set();(run.sides||[]).forEach(s=>(s.imgs||[]).forEach(im=>{if(im&&im.lock&&!im.del){n++;(im.lock.off||[]).forEach(h=>off.add(h))}}));if(!n)return '';const o=[...off].slice(0,5);return `<span class="pc" title="플랫 그림은 저장할 때 면 색을 위 색 값으로 정확히 맞춰요">색 값 고정 ${n}장</span>`+(o.length?`<span class="pc" title="그림에서 발견된, 색 목록에 없는 색이에요. 색 바꾸기에서 목록에 넣거나 그 장을 다시 그려 주세요">목록 밖 색 ${o.map(h=>`<i style="background:${esc(h)}"></i>`).join('')}</span>`:'')}
 function palEdHtml(run){const E=S.palEd[run.id];if(!E)return '';const rid=esc(run.id),n=palImgs(run).length;
-  return `<div class="paled" data-paled="${rid}"><h4>세트 색 바꾸기</h4><div class="sws">${E.map((c,k)=>`<div class="sw"><label style="background:${hexN(c.hex)}"><input type="color" value="${hexN(c.hex)}" data-palc="${rid}|${k}" aria-label="${k+1}번째 색"></label>${E.length>1?`<button type="button" class="rm" data-palrm="${rid}|${k}" aria-label="${k+1}번째 색 빼기">✕</button>`:''}<code>${esc(hexN(c.hex).toUpperCase())}</code>${c.role?`<span>${esc(String(c.role).slice(0,8))}</span>`:''}</div>`).join('')}${E.length<8?`<button type="button" class="add" data-paladd="${rid}" aria-label="색 추가">+</button>`:''}</div>
-  <p class="small">동그라미를 눌러 색을 고르세요. 이 색으로 세트 ${n}장을 모양은 그대로 두고 색만 바꿔 다시 그려요. 이전 판은 크게 보기에서 되돌릴 수 있어요.</p>
+  return `<div class="paled" data-paled="${rid}"><h4>세트 색 바꾸기</h4><div class="sws">${E.map((c,k)=>`<div class="sw"><label style="background:${hexN(c.hex)}"><input type="color" value="${hexN(c.hex)}" data-palc="${rid}|${k}" aria-label="${k+1}번째 색"></label>${E.length>1?`<button type="button" class="rm" data-palrm="${rid}|${k}" aria-label="${k+1}번째 색 빼기">✕</button>`:''}<input type="text" class="hexin" value="${esc(hexN(c.hex).toUpperCase())}" data-palhex="${rid}|${k}" maxlength="12" spellcheck="false" autocomplete="off" autocapitalize="characters" inputmode="text" aria-label="${k+1}번째 색 코드" title="눌러서 색 코드를 직접 적어요 (예: #238D82)">${c.role?`<span>${esc(String(c.role).slice(0,8))}</span>`:''}</div>`).join('')}${E.length<8?`<button type="button" class="add" data-paladd="${rid}" aria-label="색 추가">+</button>`:''}</div>
+  <p class="small">동그라미를 눌러 색을 고르거나, 아래 색 코드를 눌러 #238D82처럼 직접 적어요. 이 색으로 세트 ${n}장을 모양은 그대로 두고 색만 바꿔 다시 그려요. 이전 판은 크게 보기에서 되돌릴 수 있어요.</p>
   <div class="acts"><button type="button" class="btn sm pri" data-palgo="${rid}"${n?'':' disabled'}>이 색으로 ${n}장 다시 그리기</button><button type="button" class="btn sm" data-palx="${rid}">닫기</button></div></div>`}
+const palHexOk=(v,full)=>{v=String(v||'').trim().replace(/^#/,'');if(!full&&/^[0-9a-f]{3}$/i.test(v))v=v.replace(/./g,'$&$&');return /^[0-9a-f]{6}$/i.test(v)?'#'+v.toUpperCase():''};
+function palHexPaint(t,h){const sw=t.closest('.sw'),lb=sw&&sw.querySelector('label'),ci=sw&&sw.querySelector('input[type=color]');if(lb)lb.style.background=h;if(ci)ci.value=h.toLowerCase()}
+function palHexSet(t,commit){const [rid,k]=t.dataset.palhex.split('|'),E=S.palEd[rid];if(!E||!E[+k])return;const h=palHexOk(t.value,!commit),org=t.dataset.org||hexN(E[+k].hex);
+  if(h){E[+k].hex=h.toLowerCase();palHexPaint(t,h);t.classList.remove('bad');if(commit){t.value=h;delete t.dataset.org}return}
+  if(!commit){const raw=t.value.trim().replace(/^#/,'');t.classList.toggle('bad',/[^0-9a-f]/i.test(raw)||raw.length>6||(t.value.match(/#/g)||[]).length>1);E[+k].hex=org;palHexPaint(t,org);return}
+  E[+k].hex=org;palHexPaint(t,org);t.value=hexN(org).toUpperCase();t.classList.remove('bad');delete t.dataset.org;if(String(t.dataset.typed||'')==='1')toast('올바른 색 코드가 아니라 받지 않았어요. #238D82처럼 # 뒤에 0~9, A~F 여섯 자리로 적어 주세요.')}
+document.addEventListener('focusin',e=>{const t=e.target;if(!t.dataset||!t.dataset.palhex)return;const [rid,k]=t.dataset.palhex.split('|'),E=S.palEd[rid];if(E&&E[+k])t.dataset.org=hexN(E[+k].hex);t.dataset.typed='';setTimeout(()=>{try{t.select()}catch(x){}},0)});
+document.addEventListener('focusout',e=>{const t=e.target;if(t.dataset&&t.dataset.palhex&&t.dataset.org!=null)palHexSet(t,true)});
+document.addEventListener('keydown',e=>{const t=e.target;if(!t.dataset||!t.dataset.palhex)return;
+  if(e.key==='Enter'){e.preventDefault();palHexSet(t,true);t.blur()}
+  else if(e.key==='Escape'){e.preventDefault();e.stopPropagation();t.value=hexN(t.dataset.org||'').toUpperCase();t.dataset.typed='';palHexSet(t,true);t.blur()}},true);
 async function palGo(rid){
   const run=getRun(rid),E=S.palEd[rid];if(!run||!E)return;
   if(!mcp){toast(mcpMsg({code:'no_mcp'}));return}
@@ -2973,7 +2988,8 @@ document.addEventListener('click',async e=>{
 });
 document.addEventListener('change',e=>{const t=e.target;if(t.dataset.svchk){setSave(t.dataset.svchk,t.checked);return}if(t.dataset.pc!=null&&S.props)S.props.changes[+t.dataset.pc].sel=t.checked;if(t.name==='mode'){S.mode=t.value;remember('sm-mode',S.mode);renderChatbar();toast(S.mode==='solo'?'비교 테스트를 껐어요.':'다음 만들기부터 비교 테스트로 그려요.')}});
 document.addEventListener('input',e=>{const t=e.target,ds=t.dataset;
-  if(ds.palc){const [rid,k]=ds.palc.split('|');const E=S.palEd[rid];if(E&&E[+k]){E[+k].hex=hexN(t.value);const lb=t.parentElement;if(lb)lb.style.background=t.value;const cd=lb&&lb.parentElement.querySelector('code');if(cd)cd.textContent=t.value.toUpperCase()}return}
+  if(ds.palhex){ds.typed='1';palHexSet(t,false);return}
+  if(ds.palc){const [rid,k]=ds.palc.split('|');const E=S.palEd[rid];if(E&&E[+k]){E[+k].hex=hexN(t.value);const lb=t.parentElement;if(lb)lb.style.background=t.value;const cd=lb&&lb.parentElement.querySelector('[data-palhex]');if(cd){cd.value=t.value.toUpperCase();cd.classList.remove('bad')}}return}
   if(t.id==='gsize'){setGsz(+t.value);return}
   if(ds.pin!=null&&S.lb){S.lb.pins[+ds.pin].t=t.value;const f=$('#lb [data-fix]');if(f&&!S.fixing[S.lb.rid+S.lb.key+S.lb.i])f.disabled=false}
   if(t.id==='lbNote'&&S.lb){S.lb.note=t.value;const f=$('#lb [data-fix]');if(f&&!S.fixing[S.lb.rid+S.lb.key+S.lb.i])f.disabled=!(S.lb.pins.length||t.value.trim())}
