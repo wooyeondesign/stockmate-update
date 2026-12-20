@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { JOB as PYJOB, pyInstall } from './pyget.mjs';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { createUpdater } from './update.mjs';
@@ -86,7 +87,7 @@ function findPython(force) {
       ...(MAC ? [['/opt/homebrew/bin/python3'], ['/usr/local/bin/python3'], ['/Library/Frameworks/Python.framework/Versions/Current/bin/python3']] : [['python'], ['python3']]), WIN ? ['py', '-3'] : null].filter(c => c && c[0]);
     let bare = '';
     for (const [cmd, ...pre] of cands) { if (path.isAbsolute(cmd) && !fs.existsSync(cmd)) continue;
-      const full = await run1(cmd, [...pre, '-c', 'import sys,PIL,numpy;print(sys.executable)']); if (full) { Object.assign(PYI, { ok: true, path: full.split(/\r?\n/).pop(), why: '' }); log('python', PYI.path); return PYI; }
+      const full = await run1(cmd, [...pre, '-c', 'import sys,PIL,numpy;print(sys.executable)'], path.isAbsolute(cmd) ? 45000 : 12000);   /* 넣어 둔 Python 은 처음 켤 때 백신 검사로 오래 걸릴 수 있다 */ if (full) { Object.assign(PYI, { ok: true, path: full.split(/\r?\n/).pop(), why: '' }); log('python', PYI.path); return PYI; }
       if (!bare) { const b0 = await run1(cmd, [...pre, '-c', 'import sys;print(sys.executable)']); if (b0) bare = b0.split(/\r?\n/).pop(); } }
     Object.assign(PYI, { ok: false, path: bare, why: bare ? 'modules' : 'python' }); log('python', bare ? 'Pillow·numpy가 없어요: ' + bare : '찾지 못했어요'); return PYI;
   })();
@@ -280,7 +281,7 @@ let okOnce = false;
 
 /* ---------- HTTP ---------- */
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
-let PORT = 0; let lastSeen = Date.now(); let hadWindow = false; const PAGES = new Set();
+let PORT = 0; let lastSeen = Date.now(); let hadWindow = false; const PAGES = new Set(), BYE = new Map();
 const body = (req, max = 64e6) => new Promise((res, rej) => { const a = []; let n = 0; req.on('data', d => { n += d.length; if (n > max) { rej(Object.assign(new Error('너무 커요'), { code: 'too_big' })); req.destroy(); } else a.push(d); }); req.on('end', () => res(Buffer.concat(a))); req.on('error', rej); });
 const send = (res, code, obj, head = {}) => { const b = Buffer.isBuffer(obj) ? obj : Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj)); res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...head, 'Content-Length': b.length }); res.end(b); };
 const server = http.createServer(async (req, res) => {
@@ -293,18 +294,20 @@ const server = http.createServer(async (req, res) => {
       if (origin && origin !== 'http://' + host) return send(res, 403, { error: { code: 'forbidden', message: 'forbidden' } });
       if (p === '/api/health') return send(res, 200, { ok: true, app: 'stockmate', version: VERSION });
       if (p === '/api/bye') {  /* 창이 닫힐 때 화면이 보내는 신호. 다른 창이 없고 6초 안에 다시 열리지 않으면 끝낸다(새로 고침은 곧 다시 알림) */
-        PAGES.delete(String(u.searchParams.get('id') || '')); const at = Date.now();
+        PAGES.delete(String(u.searchParams.get('id') || '')); const at = Date.now(); BYE.set(String(u.searchParams.get('id') || ''), at); for (const [k, t] of BYE) if (at - t > 60000) BYE.delete(k);
         if (!process.env.SM_NO_WINDOW) setTimeout(() => { if (!PAGES.size && lastSeen <= at) quit('window closed'); }, 6000);
         return send(res, 200, { ok: true });
       }
       if (req.headers['x-stockmate'] !== '1') return send(res, 403, { error: { code: 'forbidden', message: 'forbidden' } });
-      lastSeen = Date.now();
+      const stale = p === '/api/ping' && BYE.has(String(u.searchParams.get('id') || '')) && Date.now() - BYE.get(String(u.searchParams.get('id') || '')) < 3000;   /* 창을 닫을 때 '닫혀요'와 '살아 있어요'가 순서가 바뀌어 오면 늦게 온 쪽은 무시(새로 고친 화면은 번호가 새로 생긴다) */
+      if (!stale) lastSeen = Date.now();
       if (p === '/api/quit' && req.method === 'POST' && process.env.SM_NO_WINDOW) { send(res, 200, { ok: true }); return quit('shell quit'); }   /* 자체 창이 끝낼 때: 그림 엔진까지 같이 정리 */
-      if (p === '/api/ping') { const id = String(u.searchParams.get('id') || ''); if (id) { PAGES.add(id); if (!okOnce) { okOnce = true; UPA.healthy(); } } return send(res, 200, { ok: true }); }   /* 화면이 떠서 신호를 보냈다 = 이 버전은 제대로 켜진다 */
+      if (p === '/api/ping') { const id = String(u.searchParams.get('id') || ''); if (id && !stale) { PAGES.add(id); if (!okOnce) { okOnce = true; UPA.healthy(); } } return send(res, 200, { ok: true }); }   /* 화면이 떠서 신호를 보냈다 = 이 버전은 제대로 켜진다 */
       if (p === '/api/codex' && req.method === 'GET') return send(res, 200, await codexState(u.searchParams.get('check') || ''));
       if (p === '/api/update' && req.method === 'GET') return send(res, 200, { ...UPD.state(), shell: !!process.env.SM_NO_WINDOW });
+      if (p === '/api/python' && req.method === 'GET') return send(res, 200, { ...PYJOB, python: PYI });
       if (p === '/api/info') { if (u.searchParams.get('recheck')) { const was = PYI.ok; await findPython(true); if (PYI.ok !== was && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } }
-        return send(res, 200, { version: VERSION, platform: process.platform, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), pickdir: MAC && !process.env.SM_NO_WINDOW, dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
+        return send(res, 200, { version: VERSION, platform: process.platform, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), pyget: WIN || !!process.env.SM_PYGET_MANIFEST, pickdir: MAC && !process.env.SM_NO_WINDOW, dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
       if (p === '/api/file') {   /* 2026-12-16 화면의 '저장'·ZIP이 줄인 미리보기(webp)가 아니라 PC에 저장된 진짜 파일을 주게 한다. 저장 폴더와 Codex 생성 폴더 안의 그림 파일만 */
         const want = path.resolve(String(u.searchParams.get('p') || '')), low = want.toLowerCase();
         const roots = [UCFG.saveRoot, path.join(os.homedir(), '.codex', 'generated_images'), WIN && !UCFG.saveRoot ? 'D:\\미리캔버스' : '', !UCFG.saveRoot ? path.join(os.homedir(), 'Downloads', 'Leewooyeon') : ''].filter(Boolean).map(r => path.resolve(r).toLowerCase() + path.sep);
@@ -317,6 +320,10 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'POST') return send(res, 405, { error: { code: 'method', message: 'POST' } });
       if (p === '/api/blob') { const b = await body(req, 40e6); return send(res, 200, blobPut(b, String(req.headers['content-type'] || '').split(';')[0])); }
       const j = JSON.parse((await body(req)).toString('utf8') || '{}');
+      if (p === '/api/python/install' && (WIN || process.env.SM_PYGET_MANIFEST)) {   /* 설치 때 Python 받기가 실패한 PC: 화면 단추로 전용 Python 을 받아 넣고, 다시 찾고, 그림 엔진을 새 Python 으로 다시 켠다 */
+        if (PYJOB.state !== 'run') pyInstall(HERE, log).then(async jb => { if (jb.state !== 'done') return; const was = PYI.ok; await findPython(true); if (PYI.ok !== was && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } }).catch(e => log('pyget', String(e && e.message || e)));
+        return send(res, 200, { ...PYJOB });
+      }
       if (p === '/api/pickdir' && req.method === 'POST' && MAC && !process.env.SM_NO_WINDOW) {   /* 맥 가벼운 모드: 브라우저 화면에는 폴더 고르기 창이 없어 맥의 폴더 고르기 창을 대신 띄운다 */
         const start = String(j.start || ''), def = start && fs.existsSync(start) && fs.statSync(start).isDirectory() ? ` default location (POSIX file ${JSON.stringify(start)})` : '';
         const r = await new Promise(ok => { let o = ''; const ch = spawn('/usr/bin/osascript', ['-e', 'activate', '-e', `POSIX path of (choose folder with prompt "그림을 저장할 폴더를 골라 주세요"${def})`], { stdio: ['ignore', 'pipe', 'ignore'] }); ch.stdout.on('data', d => o += d); ch.on('error', () => ok('')); ch.on('close', c => ok(c === 0 ? o.trim() : '')); });

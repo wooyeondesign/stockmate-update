@@ -112,6 +112,7 @@ html.sk .smd{left:var(--pl);top:var(--pt);right:var(--pr);bottom:var(--pb);borde
 .smpy{display:flex;gap:12px;align-items:flex-start;margin:0 0 14px;padding:14px 16px;border-radius:14px;background:#fff6e5;font:400 14px/1.55 "Pretendard Variable",sans-serif;color:#1c1c1e}
 .smpy b{font-weight:600;display:block}.smpy code{font:500 13px ui-monospace,Consolas,monospace;background:#fff;border-radius:6px;padding:2px 7px;user-select:all}
 .smpy button{margin-left:auto;flex:none;font:inherit;font-weight:600;border:0;border-radius:999px;height:34px;padding:0 14px;background:#007aff;color:#fff;cursor:pointer}
+.smpy .btns{margin-left:auto;flex:none;display:flex;gap:8px}.smpy .btns button{margin-left:0}.smpy .btns .sec{background:#fff;color:#007aff}.smpy button:disabled{opacity:.6;cursor:default}.smpy .perr{display:block;margin-top:4px;color:#c0392b}
 html.smflat .srow:has([data-svin="base"]){display:none}
 .smup{background:#eaf3ff}.smup span{display:block;color:#3d4350}
 .engs>.eng-c:nth-child(n+2){display:none}.engs{grid-template-columns:minmax(0,1fr)!important}
@@ -161,8 +162,18 @@ html.smflat .srow:has([data-svin="base"]){display:none}
     const mod = py.why === 'modules'; n.innerHTML = '<div><b></b><span></span></div><button type="button">다시 확인</button>'; n.querySelector('b').textContent = mod ? 'Python에 Pillow와 numpy가 없어요.' : 'Python이 없어요.';
     const sp = n.querySelector('span');
     if ((window.__smInfo || {}).platform === 'darwin') { n.querySelector('b').textContent = '그림 다듬기 도구(Python)가 준비되지 않았어요.'; sp.append('그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. 설치 묶음의 Install-Mac.command를 한 번 더 실행하면 빠진 것만 다시 받아요.'); }   /* 맥: 설치기가 전용 Python을 넣는다. 받다가 끊겼으면 설치를 다시 돌리면 된다 */
+    else if ((window.__smInfo || {}).pyget) {   /* 2026-12-20 고객 PC "Python이 없어요": 설치 때 Python 받기가 실패한 경우. python.org·pip 안내 대신 단추 하나로 전용 Python 을 받아 넣는다 */
+      n.querySelector('b').textContent = '그림 다듬기 도구(Python)가 준비되지 않았어요.';
+      sp.append('그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. ‘자동으로 넣기’를 누르면 Stock Mate 전용 Python(30MB쯤)을 받아 이 프로그램 폴더 안에만 넣어요. PC의 다른 프로그램은 건드리지 않아요.');
+      const bx = document.createElement('div'); bx.className = 'btns'; const go = document.createElement('button'); go.type = 'button'; go.textContent = '자동으로 넣기'; go.dataset.smpyget = '1'; const re = n.querySelector('button'); re.classList.add('sec'); bx.append(go, re); n.append(bx);
+      const er = document.createElement('span'); er.className = 'perr'; er.setAttribute('role', 'alert'); sp.after(er);
+      const show = j => { if (!j) return; if (j.state === 'run') { go.disabled = re.disabled = true; go.textContent = (/^(넣는 중|확인하는 중)$/.test(j.what || '') ? j.what : '받는 중') + ' ' + (j.pct || 0) + '%'; er.textContent = ''; } else if (j.state === 'fail') { go.disabled = re.disabled = false; go.textContent = '다시 넣기'; er.textContent = j.msg || '넣지 못했어요.'; } };
+      const poll = async () => { let j = null; try { j = await api('/api/python'); } catch { } show(j); if (j && j.state === 'run') return setTimeout(poll, 1000); if (j && j.state === 'done') { go.textContent = '다 넣었어요. 확인하는 중'; await refreshInfo(true); } };
+      go.onclick = async () => { go.disabled = re.disabled = true; go.textContent = '받는 중 0%'; er.textContent = ''; try { show(await api('/api/python/install', {})); } catch (e) { show({ state: 'fail', msg: (e && e.message) || '넣지 못했어요.' }); return; } poll(); };
+      api('/api/python').then(j => { if (j && j.state === 'run') { show(j); poll(); } else if (j && j.state === 'fail') show(j); }, () => { });   /* 넣는 중에 화면을 새로 열었을 때 */
+    }
     else { sp.append(mod ? '투명 PNG와 SVG를 만들 수 없어요. 명령 프롬프트에 ' : '그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. python.org 에서 Python을 설치한 뒤, 명령 프롬프트에 '); const c = document.createElement('code'); c.textContent = 'python -m pip install pillow numpy'; sp.append(c, ' 를 입력해 주세요.'); }
-    n.querySelector('button').onclick = async ev => { ev.target.disabled = true; ev.target.textContent = '확인하는 중'; await refreshInfo(true); }; }
+    n.querySelector('button:not([data-smpyget])').onclick = async ev => { ev.target.disabled = true; ev.target.textContent = '확인하는 중'; await refreshInfo(true); }; }
   /* ---- 업데이트 소식(2026-12-18 "릴리즈노트를 설정에… 상단에 공지처럼 몇 줄, 날짜+버전+내용 한 줄"): 설정 맨 위에 최근 세 줄. 내용은 ui/releases.json(버전마다 한 줄, 새 것이 위) ---- */
   window.addEventListener('DOMContentLoaded', async () => { const host = document.querySelector('#v-settings .wrap'); if (!host) return;
     let list = []; try { const r = await fetch('/releases.json', { cache: 'no-store' }); if (r.ok) list = await r.json(); } catch { }
