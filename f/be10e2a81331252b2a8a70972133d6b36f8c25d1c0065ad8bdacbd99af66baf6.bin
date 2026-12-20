@@ -92,7 +92,7 @@ function runCodex(prompt, refs) {
     const files = (refs || []).slice(0, 4).map((b64, i) => {
       const s = String(b64);
       const f = path.join(work, `ref${i + 1}.png`);
-      if (s.length < 1024 && (/^[A-Za-z]:[\\/]/.test(s) || (s[0] === '/' && fs.existsSync(s)))) { if (!fs.existsSync(s)) return null; fs.copyFileSync(s, f); return f; }  // 파일 경로도 허용 (예: C:\Users\82104\mcp-servers\brand\sheet_huin.png)
+      if (s.length < 1024 && (/^[A-Za-z]:[\\/]/.test(s) || (s[0] === '/' && fs.existsSync(s)))) { if (!fs.existsSync(s)) return null; fs.copyFileSync(s, f); return f; }  // 파일 경로도 허용 (예: C:\Users\사용자\Pictures\sheet.png)
       fs.writeFileSync(f, Buffer.from(s.replace(/^data:[^,]+,/, ''), 'base64'));
       return f;
     }).filter(Boolean);

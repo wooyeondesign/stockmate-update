@@ -1,7 +1,7 @@
 /* Stock Mate 전용 Python(Windows) 받아 넣기: 설치 때 Python 받기가 실패했거나 지워진 PC에서, 화면의 "자동으로 넣기" 단추로 다시 받는다.
    받는 파일·검사값은 설치기(pkg/setup/setup.mjs 의 PYM)와 같다(qa_pyget.js 가 둘이 같은지 본다). 공식 배포처에서만 받고 SHA-256 이 다르면 쓰지 않는다.
    프로그램 폴더 안 python\ 에만 넣고 PC의 다른 Python 은 건드리지 않는다. 다 넣은 뒤 Pillow·numpy 를 불러 봐야 자리를 바꾼다. */
-import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'; import crypto from 'node:crypto'; import { spawnSync } from 'node:child_process';
+import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'; import crypto from 'node:crypto'; import { spawn } from 'node:child_process';
 const WIN = process.platform === 'win32';
 export const PYM = { want: '3.13.17+pillow13.0.0+numpy2.5.5', pth: 'python313._pth', files: [
   { what: 'Python 3.13.17', url: 'https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip', sha: '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38', bytes: 11430000, into: '' },
@@ -32,15 +32,22 @@ async function download(url, dest, sha, bytes, what, lo, hi, log) {
   if (last) { rm(dest); throw new Fail(got > 0 ? `${what}을(를) 받는 도중에 연결이 자꾸 끊겼어요. 인터넷이 안정된 뒤 다시 눌러 주세요.` : `${what}을(를) 받는 곳(python.org, pythonhosted.org)에 닿지 못했어요. 인터넷 연결이나 회사·학교 방화벽을 확인해 주세요.`); }
   if (hash.digest('hex') !== sha) { rm(dest); throw new Fail(`받은 ${what} 파일이 공식 파일과 달라서 쓰지 않고 지웠어요(검사값 불일치). 다시 눌러 주세요.`); }
 }
-function unzipInto(zip, dir, log) {
+/* 동기 실행(spawnSync)을 쓰면 푸는 몇 분 동안 Stock Mate 서버가 통째로 서서 화면이 멈춘 것처럼 보인다(12-20 설치기 고객 사례와 같은 원인) */
+function run(cmd, args, { timeout = 600000 } = {}) {
+  return new Promise(res => { let p, err = '', done = false; const fin = r => { if (done) return; done = true; clearTimeout(t); res({ stderr: err, ...r }); };
+    const t = setTimeout(() => { try { p.kill(); } catch { } fin({ status: null, error: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }) }); }, timeout);
+    try { p = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] }); } catch (e) { return fin({ status: null, error: e }); }
+    p.stderr.on('data', d => { err = (err + d).slice(-4000); }); p.on('error', e => fin({ status: null, error: e })); p.on('close', c => fin({ status: c })); });
+}
+async function unzipInto(zip, dir, log) {
   fs.mkdirSync(dir, { recursive: true });
   if (WIN) {   // 윈도우 10(1803~)에 들어 있는 tar.exe 가 zip 도 푼다. 안 되면 PowerShell
     const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-    let r = fs.existsSync(tar) ? spawnSync(tar, ['-xf', zip, '-C', dir], { windowsHide: true, timeout: 600000 }) : { status: 1 };
+    let r = fs.existsSync(tar) ? await run(tar, ['-xf', zip, '-C', dir]) : { status: 1 };
     if (r.status !== 0) { log('pyget tar failed → powershell'); const q = s => "'" + String(s).replace(/'/g, "''") + "'";
-      r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead(${q(zip)}); try { foreach($e in $z.Entries){ $t=[IO.Path]::Combine(${q(dir)}, $e.FullName); if($e.FullName.EndsWith('/')){ [IO.Directory]::CreateDirectory($t)|Out-Null } else { [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($t))|Out-Null; [IO.Compression.ZipFileExtensions]::ExtractToFile($e,$t,$true) } } } finally { $z.Dispose() }`], { windowsHide: true, timeout: 600000 }); }
+      r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead(${q(zip)}); try { foreach($e in $z.Entries){ $t=[IO.Path]::Combine(${q(dir)}, $e.FullName); if($e.FullName.EndsWith('/')){ [IO.Directory]::CreateDirectory($t)|Out-Null } else { [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($t))|Out-Null; [IO.Compression.ZipFileExtensions]::ExtractToFile($e,$t,$true) } } } finally { $z.Dispose() }`]); }
     if (r.status !== 0) throw new Fail('받은 파일을 풀지 못했어요. 디스크 공간을 확인하고 다시 눌러 주세요.');
-  } else { const r = spawnSync(process.env.SM_PYGET_PY || 'python3', ['-c', 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])', zip, dir], { timeout: 600000 }); if (r.status !== 0) throw new Fail('받은 파일을 풀지 못했어요.'); }
+  } else { const r = await run(process.env.SM_PYGET_PY || 'python3', ['-c', 'import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])', zip, dir]); if (r.status !== 0) throw new Fail('받은 파일을 풀지 못했어요.'); }
 }
 export async function pyInstall(appDir, log = () => { }) {
   if (JOB.state === 'run') return JOB;
@@ -52,11 +59,11 @@ export async function pyInstall(appDir, log = () => { }) {
     rm(tmp); fs.mkdirSync(tmp, { recursive: true }); let done = 0; const got = [];
     for (const f of M.files) { const t = path.join(tmp, path.basename(new URL(f.url).pathname)); await download(f.url, t, f.sha, f.bytes, f.what, 1 + 87 * done / total, 1 + 87 * (done + f.bytes) / total, log); done += f.bytes; got.push([t, f]); }
     JOB.what = '넣는 중'; JOB.pct = 90; rm(stage); fs.mkdirSync(stage, { recursive: true });
-    for (const [t, f] of got) unzipInto(t, f.into ? path.join(stage, ...f.into.split('/')) : stage, log);
+    let k = 0; for (const [t, f] of got) { JOB.what = `푸는 중 ${++k}/${got.length}`; JOB.pct = 88 + 2 * k; await unzipInto(t, f.into ? path.join(stage, ...f.into.split('/')) : stage, log); }
     fs.writeFileSync(path.join(stage, M.pth), ['python' + M.pth.replace(/\D/g, '') + '.zip', '.', 'Lib\\site-packages', '..\\engine', ''].join('\r\n'));   // 이 Python 은 자기 폴더와 엔진 폴더만 본다(설치기와 같음)
     const exe = path.join(stage, 'python.exe'); if (!WIN) try { fs.chmodSync(exe, 0o755); } catch { }
     JOB.what = '확인하는 중'; JOB.pct = 95;
-    const v = spawnSync(exe, ['-c', 'import PIL, numpy'], { windowsHide: true, timeout: 180000, encoding: 'utf8' });   // 처음에는 백신 검사로 오래 걸릴 수 있다
+    let v; for (let turn = 1; turn <= 2; turn++) { v = await run(exe, ['-c', 'import PIL, numpy'], { timeout: 180000 }); if (v.status === 0 || !(v.error && v.error.code === 'ETIMEDOUT')) break; JOB.what = '한 번 더 확인하는 중'; }   // 처음에는 백신 검사로 오래 걸릴 수 있다. 3분씩 두 번까지
     if (v.status !== 0) { log('pyget verify', v.status, String(v.error || ''), String(v.stderr || '').trim().split(/\r?\n/).pop()); throw new Fail('넣은 Python이 실행되지 않았어요. 백신 프로그램이나 Windows 보안(스마트 앱 컨트롤)이 막았을 수 있어요.'); }
     fs.writeFileSync(path.join(stage, 'stockmate_python.txt'), M.want);
     rm(old); if (fs.existsSync(PYDIR)) fs.renameSync(PYDIR, old); fs.renameSync(stage, PYDIR); rm(old);

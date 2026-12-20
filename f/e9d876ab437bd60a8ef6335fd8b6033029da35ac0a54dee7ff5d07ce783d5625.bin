@@ -3122,7 +3122,7 @@ async function appPerms(){if(!DESK||!DESK.permissions)return;try{const st=await 
 async function localStart(){
   if(LOCAL||!DESK||!DESK.childProcess)return;
   try{
-    let cmd='node',args=['C:\\Users\\82104\\mcp-servers\\codex-image\\codex-image-mcp.mjs'];
+    let cmd='node',args=['~/mcp-servers/codex-image/codex-image-mcp.mjs'];
     try{const cfg=JSON.parse(await DESK.fs.readFile('~/AppData/Roaming/Claude/claude_desktop_config.json','utf8'));const sv=cfg&&cfg.mcpServers&&cfg.mcpServers['codex-image'];if(sv&&Array.isArray(sv.args)&&sv.args.length){cmd=sv.command||cmd;args=sv.args.map(String)}}catch{}
     const p=DESK.childProcess.spawn(cmd,args);let buf='',seq=1,dead=false;const wait=new Map();
     const die=why=>{if(dead)return;dead=true;if(LOCAL&&LOCAL.p===p){LOCAL=null;if(MCP0)mcp=MCP0}APP.err=why;for(const w of wait.values())w.rej({code:'local_exit',message:why});wait.clear();renderAppPill()};

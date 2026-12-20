@@ -2,10 +2,10 @@
 # Stock Mate 맥 베타 · 한 줄 설치
 #   설치:  bash -c "$(curl -fsSL https://raw.githubusercontent.com/wooyeondesign/stockmate-update/main/mac/install.sh)"
 #   확인:  위 줄 끝에  " - check"      제거:  " - uninstall"
-# 하는 일: 설치 묶음(StockMate_Mac_1.4.15.zip)을 받아 검사값을 확인하고, 임시 폴더에 풀어 Install-Mac.command 를 실행한 뒤 임시 폴더를 지운다.
+# 하는 일: 설치 묶음(StockMate_Mac_1.4.16.zip)을 받아 검사값을 확인하고, 임시 폴더에 풀어 Install-Mac.command 를 실행한 뒤 임시 폴더를 지운다.
 # curl 로 받은 파일에는 "인터넷에서 받은 파일" 표시가 붙지 않아 맥의 차단 창이 뜨지 않는다. 관리자 암호는 쓰지 않는다.
 BASE="${SM_MAC_BASE:-https://raw.githubusercontent.com/wooyeondesign/stockmate-update/main/mac}"
-ZIP="StockMate_Mac_1.4.15.zip"; SHA="e59d80f013737e724d90c31d573ce2f30937f76277419a1d4f07738fb3c0b741"; VER="1.4.15"
+ZIP="StockMate_Mac_1.4.16.zip"; SHA="e4aff7233993fa67530a743d2375c8e82c505dbef68c760f71befb27326b2824"; VER="1.4.16"
 fail() { echo; echo "  $1"; echo "  이 창의 글을 그대로 leewooyeondesign@gmail.com 으로 보내 주세요."; echo; [ -n "$TMPD" ] && rm -rf "$TMPD"; exit 1; }
 if [ "$(uname -s)" != "Darwin" ] && [ -z "$SM_FAKE_DARWIN" ]; then fail "이 명령은 맥의 터미널에서 실행해 주세요."; fi
 MODE="${1:-install}"
