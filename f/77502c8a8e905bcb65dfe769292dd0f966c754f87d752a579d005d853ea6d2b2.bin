@@ -743,6 +743,13 @@ def vectorize(src, opt):
     W, H = im.size; unitpx = max(0.4, max(W, H) / 2048.0)          # 작은 그림에서도 기준값이 너무 작아지지 않게
     arr = np.asarray(im); alpha = arr[..., 3]
     ok = alpha >= 128
+    # 반투명으로 그린 그림(연필·브러시를 옅게 쓴 PNG): 반쯤 넘게 보이는 곳만 남기면 거의 다 사라져 빈 SVG가 된다(12-21 구매자 '열면 그림이 하나도 없어요').
+    # 보이는 픽셀 대부분이 반투명이면, 보이는 정도의 절반을 기준으로 다시 나눠 선과 면을 살린다. 원래 불투명한 그림은 그대로
+    vis = alpha >= 16; nvis = int(vis.sum())
+    if nvis and int(ok.sum()) < 0.5 * nvis:
+        thr = max(16, int(np.median(alpha[vis]) * 0.5))
+        arr = arr.copy(); arr[..., 3] = np.where(alpha >= thr, 255, 0).astype(arr.dtype); alpha = arr[..., 3]; ok = alpha >= 128
+        im = Image.fromarray(arr, 'RGBA')
     if not ok.any(): return None, {'error': 'empty'}
     if ok.all() and not opt.get('keepWhite'):                       # 투명 없는 그림: 가장자리 흰 바탕은 비움
         pass
