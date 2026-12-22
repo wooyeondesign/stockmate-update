@@ -1,0 +1,31 @@
+/* Codex 의 그림 도구에 진짜 투명 배경 스위치(transparent_background)가 있는지 (2026-12-22)
+   0.179.0 에서 확인. 실행 파일 안의 도구 설명에 그 이름이 들어 있는지 한 번 훑어 보고, 판(version)마다 기억한다.
+   SM_CODEX_ALPHA=1 / 0 이면 훑지 않고 그 값 (시험·끄기용) */
+import fs from 'node:fs';
+import path from 'node:path';
+
+const KEY = Buffer.from('Set `transparent_background` to true');   /* 0.150 에도 같은 이름의 기록 칸은 있었지만 도구에 스위치를 켜라는 설명은 0.170 쯤부터 */
+const memo = new Map();
+const TRIPLE = { 'win32-x64': 'x86_64-pc-windows-msvc', 'win32-arm64': 'aarch64-pc-windows-msvc', 'darwin-x64': 'x86_64-apple-darwin', 'darwin-arm64': 'aarch64-apple-darwin', 'linux-x64': 'x86_64-unknown-linux-musl', 'linux-arm64': 'aarch64-unknown-linux-musl' };
+
+function binOf(codexJs) {
+  const pk = path.dirname(path.dirname(codexJs)), key = `${process.platform}-${process.arch}`, tri = TRIPLE[key]; if (!tri) return '';
+  const exe = process.platform === 'win32' ? 'codex.exe' : 'codex', plat = `codex-${key}`;
+  return [path.join(pk, 'node_modules', '@openai', plat, 'vendor', tri, 'bin', exe), path.join(path.dirname(pk), plat, 'vendor', tri, 'bin', exe), path.join(pk, 'vendor', tri, 'bin', exe)].find(f => { try { return fs.statSync(f).isFile(); } catch { return false; } }) || '';
+}
+function scan(file) {
+  return new Promise(res => {
+    let tail = Buffer.alloc(0), hit = false; const st = fs.createReadStream(file, { highWaterMark: 4 << 20 });
+    st.on('data', d => { const b = Buffer.concat([tail, d]); if (b.indexOf(KEY) >= 0) { hit = true; st.destroy(); return res(true); } tail = b.subarray(Math.max(0, b.length - KEY.length)); });
+    st.on('end', () => res(hit)); st.on('error', () => res(false)); st.on('close', () => res(hit));
+  });
+}
+export function codexVersion(codexJs) { try { return JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(codexJs)), 'package.json'), 'utf8')).version || ''; } catch { return ''; } }
+export function codexAlpha(codexJs) {
+  const env = process.env.SM_CODEX_ALPHA; if (env === '1' || env === '0') return Promise.resolve(env === '1');
+  if (!codexJs || !fs.existsSync(codexJs)) return Promise.resolve(false);
+  const bin = binOf(codexJs); if (!bin) return Promise.resolve(false);
+  let k = bin; try { const s = fs.statSync(bin); k += '|' + s.size + '|' + s.mtimeMs; } catch { }
+  if (!memo.has(k)) memo.set(k, scan(bin));
+  return memo.get(k);
+}

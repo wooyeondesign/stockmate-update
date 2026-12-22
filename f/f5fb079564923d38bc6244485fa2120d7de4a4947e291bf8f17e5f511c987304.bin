@@ -112,7 +112,7 @@ html.sk .smd{left:var(--pl);top:var(--pt);right:var(--pr);bottom:var(--pb);borde
 .smpy{display:flex;gap:12px;align-items:flex-start;margin:0 0 14px;padding:14px 16px;border-radius:14px;background:#fff6e5;font:400 14px/1.55 "Pretendard Variable",sans-serif;color:#1c1c1e}
 .smpy b{font-weight:600;display:block}.smpy code{font:500 13px ui-monospace,Consolas,monospace;background:#fff;border-radius:6px;padding:2px 7px;user-select:all}
 .smpy button{margin-left:auto;flex:none;font:inherit;font-weight:600;border:0;border-radius:999px;height:34px;padding:0 14px;background:#007aff;color:#fff;cursor:pointer}
-.smpy .btns{margin-left:auto;flex:none;display:flex;gap:8px}.smpy .btns button{margin-left:0}.smpy .btns .sec{background:#fff;color:#007aff}.smpy button:disabled{opacity:.6;cursor:default}.smpy .perr{display:block;margin-top:4px;color:#c0392b}
+.smpy.soft{background:#fff;border-color:#e5e5ea}.smpy .pcx{display:block;margin-top:6px}.smpy .pcx .link{all:unset;cursor:pointer;color:#007AFF;font-weight:600}.smpy .pblock{display:block;margin-top:6px;font-weight:600;color:#c62828}.smpy.smflash{animation:smflash 1.1s ease 2}@keyframes smflash{50%{box-shadow:0 0 0 4px rgba(0,122,255,.35)}}.smpy .btns{margin-left:auto;flex:none;display:flex;gap:8px}.smpy .btns button{margin-left:0}.smpy .btns .sec{background:#fff;color:#007aff}.smpy button:disabled{opacity:.6;cursor:default}.smpy .perr{display:block;margin-top:4px;color:#c0392b}
 html.smflat .srow:has([data-svin="base"]){display:none}
 .smup{background:#eaf3ff}.smup span{display:block;color:#3d4350}
 .engs>.eng-c:nth-child(n+2){display:none}.engs{grid-template-columns:minmax(0,1fr)!important}
@@ -133,6 +133,12 @@ html.smflat .srow:has([data-svin="base"]){display:none}
   }
   /* 처음 "만들기"를 누를 때 저장 폴더부터 정한다 */
   window.__smAskFolder = askFolder;   /* 변환기처럼 만들기 밖에서 저장 폴더가 필요할 때 */
+  /* 12-22 투명 PNG 20장이 분홍 바탕 그대로 나온 사례: 배경 지우기 도구(Python)가 없는 PC에서 10분 넘게 그린 뒤에야 실패를 알게 됐다 → 투명 PNG는 시작 전에 막고 위 안내로 보낸다 */
+  document.addEventListener('submit', e => { if (!e.target || e.target.id !== 'maker') return; const py = (window.__smInfo || {}).python, c = document.querySelector('[data-cat][aria-checked="true"]');
+    const n = document.getElementById('smPy'); if (!py || py.ok || py.why === 'checking' || ((window.__smInfo || {}).alpha && (window.__smInfo || {}).alphaMode !== 'off') || !c || c.dataset.cat !== 'png' || !n) return; e.preventDefault(); e.stopImmediatePropagation();   /* Codex 가 처음부터 투명으로 주면(alpha) Python 없이도 된다 */
+    let m = n.querySelector('.pblock'); if (!m) { m = document.createElement('span'); m.className = 'pblock'; m.setAttribute('role', 'alert'); const sp = n.querySelector('div > span'); sp ? sp.after(m) : n.prepend(m); }
+    m.textContent = '투명 PNG는 배경을 지우는 이 도구가 있어야 만들 수 있어요. 먼저 넣어 주세요. 일러스트·실사·배경은 지금 바로 만들 수 있어요.';
+    n.scrollIntoView({ block: 'center', behavior: 'smooth' }); n.classList.remove('smflash'); void n.offsetWidth; n.classList.add('smflash'); }, true);
   document.addEventListener('submit', e => { if (!e.target || e.target.id !== 'maker' || (window.__smInfo || {}).saveRoot) return; e.preventDefault(); e.stopImmediatePropagation(); askFolder(() => e.target.requestSubmit()); }, true);
   document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('[data-smpick]'); if (!b) return; e.preventDefault(); if (document.querySelector('#now .s1.on')) { const m = document.querySelector('[data-smroot]'); if (m) m.textContent = '그리는 중에는 바꿀 수 없어요. 끝난 뒤에 눌러 주세요.'; return; } askFolder(() => { const m = document.querySelector('[data-smroot]'); if (m) m.textContent = ROOTS.mican; }); }, true);
   /* Python이 없으면 무엇이 안 되고 무엇을 깔아야 하는지 만들기 화면 위에 알려 준다 */
@@ -160,19 +166,25 @@ html.smflat .srow:has([data-svin="base"]){display:none}
   function pyNote() { const py = (window.__smInfo || {}).python, host = document.querySelector('main'); let n = document.getElementById('smPy'); if (!py || py.ok || py.why === 'checking' || !host) { n && n.remove(); return; }
     if (!n) { n = document.createElement('div'); n.id = 'smPy'; n.className = 'smpy'; n.setAttribute('role', 'status'); host.prepend(n); }
     const mod = py.why === 'modules'; n.innerHTML = '<div><b></b><span></span></div><button type="button">다시 확인</button>'; n.querySelector('b').textContent = mod ? 'Python에 Pillow와 numpy가 없어요.' : 'Python이 없어요.';
-    const sp = n.querySelector('span');
-    if ((window.__smInfo || {}).platform === 'darwin') { n.querySelector('b').textContent = '그림 다듬기 도구(Python)가 준비되지 않았어요.'; sp.append('그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. 설치 묶음의 Install-Mac.command를 한 번 더 실행하면 빠진 것만 다시 받아요.'); }   /* 맥: 설치기가 전용 Python을 넣는다. 받다가 끊겼으면 설치를 다시 돌리면 된다 */
+    const sp = n.querySelector('span'), inf = window.__smInfo || {}, AU = inf.alpha && inf.alphaMode !== 'off', NO = AU ? '투명 PNG는 그대로 만들 수 있어요(Codex가 처음부터 투명으로 그려요). SVG 변환은 이 도구가 있어야 해요.' : '그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요.';
+    if (AU) n.classList.add('soft'); else n.classList.remove('soft');
+    if ((window.__smInfo || {}).platform === 'darwin') { n.querySelector('b').textContent = '그림 다듬기 도구(Python)가 준비되지 않았어요.'; sp.append(NO + ' 설치 묶음의 Install-Mac.command를 한 번 더 실행하면 빠진 것만 다시 받아요.'); }   /* 맥: 설치기가 전용 Python을 넣는다. 받다가 끊겼으면 설치를 다시 돌리면 된다 */
     else if ((window.__smInfo || {}).pyget) {   /* 2026-12-20 고객 PC "Python이 없어요": 설치 때 Python 받기가 실패한 경우. python.org·pip 안내 대신 단추 하나로 전용 Python 을 받아 넣는다 */
       n.querySelector('b').textContent = '그림 다듬기 도구(Python)가 준비되지 않았어요.';
-      sp.append('그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. ‘자동으로 넣기’를 누르면 Stock Mate 전용 Python(30MB쯤)을 받아 이 프로그램 폴더 안에만 넣어요. PC의 다른 프로그램은 건드리지 않아요.');
+      sp.append(NO + ' ‘자동으로 넣기’를 누르면 Stock Mate 전용 Python(30MB쯤)을 받아 이 프로그램 폴더 안에만 넣어요. PC의 다른 프로그램은 건드리지 않아요.');
       const bx = document.createElement('div'); bx.className = 'btns'; const go = document.createElement('button'); go.type = 'button'; go.textContent = '자동으로 넣기'; go.dataset.smpyget = '1'; const re = n.querySelector('button'); re.classList.add('sec'); bx.append(go, re); n.append(bx);
       const er = document.createElement('span'); er.className = 'perr'; er.setAttribute('role', 'alert'); sp.after(er);
       const show = j => { if (!j) return; if (j.state === 'run') { go.disabled = re.disabled = true; go.textContent = (/(넣는|푸는|확인하는) 중/.test(j.what || '') ? j.what : '받는 중') + ' ' + (j.pct || 0) + '%'; er.textContent = ''; } else if (j.state === 'fail') { go.disabled = re.disabled = false; go.textContent = '다시 넣기'; er.textContent = j.msg || '넣지 못했어요.'; } };
-      const poll = async () => { let j = null; try { j = await api('/api/python'); } catch { } show(j); if (j && j.state === 'run') return setTimeout(poll, 1000); if (j && j.state === 'done') { go.textContent = '다 넣었어요. 확인하는 중'; await refreshInfo(true); } };
+      const poll = async () => { let j = null; try { j = await api('/api/python'); } catch { } show(j); if (j && j.state === 'run') return setTimeout(poll, 1000); if (j && j.state === 'done') { go.textContent = '다 넣었어요. 확인하는 중'; await refreshInfo(true); setTimeout(() => { try { window.__smHeal && window.__smHeal(); } catch { } }, 3000); } };   /* 넣은 뒤 배경을 못 지웠던 투명 PNG 를 다시 지운다 */
       go.onclick = async () => { go.disabled = re.disabled = true; go.textContent = '받는 중 0%'; er.textContent = ''; try { show(await api('/api/python/install', {})); } catch (e) { show({ state: 'fail', msg: (e && e.message) || '넣지 못했어요.' }); return; } poll(); };
       api('/api/python').then(j => { if (j && j.state === 'run') { show(j); poll(); } else if (j && j.state === 'fail') show(j); }, () => { });   /* 넣는 중에 화면을 새로 열었을 때 */
     }
-    else { sp.append(mod ? '투명 PNG와 SVG를 만들 수 없어요. 명령 프롬프트에 ' : '그림은 그려지지만 투명 PNG와 SVG는 만들 수 없어요. python.org 에서 Python을 설치한 뒤, 명령 프롬프트에 '); const c = document.createElement('code'); c.textContent = 'python -m pip install pillow numpy'; sp.append(c, ' 를 입력해 주세요.'); }
+    else { sp.append(mod ? (AU ? 'SVG 변환은 이 도구가 있어야 해요. 명령 프롬프트에 ' : '투명 PNG와 SVG를 만들 수 없어요. 명령 프롬프트에 ') : NO + ' python.org 에서 Python을 설치한 뒤, 명령 프롬프트에 '); const c = document.createElement('code'); c.textContent = 'python -m pip install pillow numpy'; sp.append(c, ' 를 입력해 주세요.'); }
+    if (inf.codex && !inf.alpha) {   /* 12-22 옛 Codex: 최신으로 바꾸면 처음부터 투명으로 받아 Python 없이도 투명 PNG */
+      const cu = document.createElement('span'); cu.className = 'pcx'; cu.append('지금 Codex(' + (inf.codexVer || '옛 판') + ')를 최신으로 바꾸면 Python 없이도 투명 PNG를 만들 수 있어요. ');
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'link'; b.textContent = 'Codex 최신으로 바꾸기'; cu.append(b); sp.after(cu);
+      b.onclick = async () => { b.disabled = true; b.textContent = 'Codex 받는 중'; let j = null; try { j = await api('/api/codex/install', {}); } catch { }
+        const wait = async () => { try { j = await api('/api/codex'); } catch { } if (j && j.installing) return setTimeout(wait, 2000); if (j && j.err) { b.disabled = false; b.textContent = '다시 받기'; cu.title = j.err; return; } b.textContent = '바꿨어요. 확인하는 중'; await refreshInfo(true); }; wait(); }; }
     n.querySelector('button:not([data-smpyget])').onclick = async ev => { ev.target.disabled = true; ev.target.textContent = '확인하는 중'; await refreshInfo(true); }; }
   /* ---- 업데이트 소식(2026-12-18 "릴리즈노트를 설정에… 상단에 공지처럼 몇 줄, 날짜+버전+내용 한 줄"): 설정 맨 위에 최근 세 줄. 내용은 ui/releases.json(버전마다 한 줄, 새 것이 위) ---- */
   window.addEventListener('DOMContentLoaded', async () => { const host = document.querySelector('#v-settings .wrap'); if (!host) return;
@@ -186,6 +198,24 @@ html.smflat .srow:has([data-svin="base"]){display:none}
     box.append(nh, ul);
     if (list.length > 3) { const more = document.createElement('button'); more.type = 'button'; more.className = 'more'; more.textContent = '이전 소식 더 보기'; more.setAttribute('aria-expanded', 'false'); more.onclick = () => { const open = more.getAttribute('aria-expanded') !== 'true'; more.setAttribute('aria-expanded', String(open)); [...ul.children].forEach((li, i) => { if (i >= 3) li.hidden = !open; }); more.textContent = open ? '접기' : '이전 소식 더 보기'; }; box.appendChild(more); }
     host.prepend(box); });
+  /* ---- 투명 PNG 받는 방식(12-22 "GPT에서 아예 투명으로 가져오는 방법은 없냐"): Codex 에 투명 배경 스위치가 있을 때만 보인다 ---- */
+  window.addEventListener('DOMContentLoaded', () => { const host = document.querySelector('#v-settings .wrap'); if (!host) return;
+    const st = document.createElement('style'); st.textContent = '.smalpha{background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 18px;margin:0 0 28px}.smalpha b{font-size:14px;font-weight:600}.smalpha p{margin:6px 0 10px;font-size:13px;color:var(--mute2);line-height:1.55}.smalpha .lnk{all:unset;cursor:pointer;color:#007AFF;font-weight:600}.smalpha .seg[hidden]{display:none}.smalpha .seg{display:inline-flex;background:#F2F2F7;border-radius:10px;padding:3px;gap:2px}.smalpha .seg button{all:unset;cursor:pointer;padding:6px 12px;border-radius:8px;font-size:13px}.smalpha .seg button[aria-pressed="true"]{background:#fff;color:#007AFF;font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.12)}'; document.head.appendChild(st);
+    const box = document.createElement('section'); box.className = 'smalpha'; box.id = 'smAlpha'; box.hidden = true; box.setAttribute('aria-label', '투명 PNG 받는 방식');
+    const t = document.createElement('b'); t.textContent = '투명 PNG 받는 방식'; const d = document.createElement('p');
+    d.textContent = 'Codex가 처음부터 투명 배경으로 그리게 할 수 있어요(시험 중). 자동은 그림 다듬기 도구(Python)가 없을 때만 투명으로 받고, 있으면 지금처럼 분홍 바탕을 지워요.';
+    const seg = document.createElement('div'); seg.className = 'seg'; seg.setAttribute('role', 'group');
+    const OPT = [['auto', '자동'], ['on', '처음부터 투명(시험)'], ['off', '분홍 바탕 지우기']];
+    const up = document.createElement('p'); up.className = 'up'; up.hidden = true; const ub = document.createElement('button'); ub.type = 'button'; ub.className = 'lnk'; ub.textContent = 'Codex 최신으로 바꾸기';
+    ub.onclick = async () => { ub.disabled = true; ub.textContent = 'Codex 받는 중'; let j = null; try { j = await api('/api/codex/install', {}); } catch { }
+      const wait = async () => { try { j = await api('/api/codex'); } catch { } if (j && j.installing) return setTimeout(wait, 2000); if (j && j.err) { ub.disabled = false; ub.textContent = '다시 받기'; up.title = j.err; return; } ub.textContent = '바꿨어요'; await refreshInfo(true); draw(); }; wait(); };
+    const draw = () => { const inf = window.__smInfo || {}; box.hidden = !inf.codex; seg.hidden = !inf.alpha; up.hidden = !!inf.alpha || !inf.codex;   /* 옛 Codex: 스위치가 없으니 최신으로 바꾸는 단추만 */
+      if (!inf.alpha && inf.codex) { up.firstChild && up.firstChild.nodeType === 3 ? up.firstChild.textContent = '지금 Codex(' + (inf.codexVer || '옛 판') + ')에는 이 기능이 없어요. 최신으로 바꾸면 쓸 수 있어요. ' : up.prepend('지금 Codex(' + (inf.codexVer || '옛 판') + ')에는 이 기능이 없어요. 최신으로 바꾸면 쓸 수 있어요. '); }
+      [...seg.children].forEach(b => b.setAttribute('aria-pressed', String(b.dataset.m === (inf.alphaMode || 'auto')))); };
+    up.append(ub);
+    OPT.forEach(([m, l]) => { const b = document.createElement('button'); b.type = 'button'; b.dataset.m = m; b.textContent = l; b.onclick = async () => { try { await api('/api/alpha', { mode: m }); } catch { } await refreshInfo(true); draw(); }; seg.appendChild(b); });
+    box.append(t, d, up, seg); const news = document.getElementById('smNews'); news ? news.after(box) : host.prepend(box);
+    draw(); let k = 0; const tick = setInterval(() => { draw(); if (++k > 20) clearInterval(tick); }, 1000); window.addEventListener('sm-info', draw); });
   /* ---- 업데이트: 새 버전은 프로그램이 알아서 받아 두고 다음에 켤 때 바뀐다. 여기서는 알리기만 한다 ---- */
   let upLast = null, upFast = 0;
   const upWord = u => !u ? '' : u.status === 'checking' ? ' · 새 버전 확인하는 중' : u.status === 'downloading' ? ` · 새 버전(${u.latest}) 받는 중 ${u.done}/${u.total}` : u.status === 'ready' ? ` · 새 버전(${u.latest}) 준비됨, 다음에 켤 때 바뀌어요` : u.status === 'uptodate' ? ' · 최신 버전이에요' : u.status === 'held' ? ` · 새 버전(${u.latest})이 이 PC에서 켜지지 않아 다음 버전을 기다려요` : u.status === 'error' ? ' · ' + (u.error || '확인하지 못했어요') : '';

@@ -12,6 +12,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { JOB as PYJOB, pyInstall } from './pyget.mjs';
+import { codexAlpha, codexVersion } from './engine/codex-alpha.mjs';   /* 12-22 Codex 에 투명 배경 스위치가 있으면 Python 없이도 투명 PNG */
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { createUpdater } from './update.mjs';
@@ -104,7 +105,7 @@ function engineStart() {
     const file = enginePath();
     if (!file) return rej(Object.assign(new Error('그림 엔진 파일을 찾지 못했어요. 프로그램을 다시 설치해 주세요.'), { code: 'no_engine' }));
     ENG.file = file;
-    const p = spawn(process.execPath, [file], { cwd: path.dirname(file), windowsHide: true, env: { ...process.env, ...(UCFG.saveRoot ? { SM_SAVE_ROOT: UCFG.saveRoot, SM_SAVE_FLAT: UCFG.saveFlat ? '1' : '' } : {}), ...(py.ok ? { PYTHON_BIN: py.path } : {}) }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const p = spawn(process.execPath, [file], { cwd: path.dirname(file), windowsHide: true, env: { ...process.env, ...(UCFG.saveRoot ? { SM_SAVE_ROOT: UCFG.saveRoot, SM_SAVE_FLAT: UCFG.saveFlat ? '1' : '' } : {}), ...(py.ok ? { PYTHON_BIN: py.path } : {}), SM_PY_OK: py.ok ? '1' : '0', SM_ALPHA_MODE: ['on', 'off'].includes(UCFG.alphaMode) ? UCFG.alphaMode : 'auto' }, stdio: ['pipe', 'pipe', 'pipe'] });
     ENG.p = p; ENG.buf = '';
     const dead = why => { if (ENG.p !== p) return; ENG.p = null; ENG.ready = null; for (const w of ENG.wait.values()) w.rej(Object.assign(new Error(why), { code: 'engine_exit' })); ENG.wait.clear(); log('engine', why); };
     p.stdout.on('data', d => {
@@ -148,6 +149,7 @@ const CODEX_BIN = process.env.CODEX_BIN || path.join(process.env.APPDATA || '', 
 const CODEX_CANDS = [path.join(path.dirname(CODEX_BIN), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(path.dirname(process.execPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), ...(process.env.SM_NPM_PREFIX ? [path.join(process.env.SM_NPM_PREFIX, 'lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'), path.join(process.env.SM_NPM_PREFIX, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')] : [])];
 let CODEX_JS = CODEX_CANDS.find(f => fs.existsSync(f)) || CODEX_CANDS[0];
 const codexFind = () => { CODEX_JS = CODEX_CANDS.find(f => fs.existsSync(f)) || CODEX_CANDS[0]; return fs.existsSync(CODEX_JS); };
+setTimeout(() => { try { if (codexFind()) codexAlpha(CODEX_JS); } catch { } }, 1500);   /* 투명 스위치 찾기를 미리(큰 실행 파일을 한 번 훑는다) */
 /* Codex 준비: 쓰는 사람이 명령 창을 열지 않아도 되게, 프로그램이 npm으로 받아 넣고 ChatGPT 로그인 창을 띄운다 */
 const NPM_CLI = [path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'), path.join(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')].find(f => fs.existsSync(f)) || '';
 const CX = { installing: false, err: '', login: null, loginUrl: '', logged: null, at: 0 };
@@ -307,7 +309,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/update' && req.method === 'GET') return send(res, 200, { ...UPD.state(), shell: !!process.env.SM_NO_WINDOW });
       if (p === '/api/python' && req.method === 'GET') return send(res, 200, { ...PYJOB, python: PYI });
       if (p === '/api/info') { if (u.searchParams.get('recheck')) { const was = PYI.ok; await findPython(true); if (PYI.ok !== was && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } }
-        return send(res, 200, { version: VERSION, platform: process.platform, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), pyget: WIN || !!process.env.SM_PYGET_MANIFEST, pickdir: MAC && !process.env.SM_NO_WINDOW, dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path } }); }
+        return send(res, 200, { version: VERSION, platform: process.platform, data: DATA, engine: enginePath(), codex: codexFind(), node: process.version, saveRoot: UCFG.saveRoot || '', saveFlat: !!UCFG.saveFlat, saveSuggest: saveSuggest(), pyget: WIN || !!process.env.SM_PYGET_MANIFEST, pickdir: MAC && !process.env.SM_NO_WINDOW, dev: UCFG.dev === true, python: { ok: PYI.ok, why: PYI.why, path: PYI.path }, alpha: codexFind() ? await codexAlpha(CODEX_JS) : false, alphaMode: ['on', 'off'].includes(UCFG.alphaMode) ? UCFG.alphaMode : 'auto', codexVer: codexFind() ? codexVersion(CODEX_JS) : '' }); }
       if (p === '/api/file') {   /* 2026-12-16 화면의 '저장'·ZIP이 줄인 미리보기(webp)가 아니라 PC에 저장된 진짜 파일을 주게 한다. 저장 폴더와 Codex 생성 폴더 안의 그림 파일만 */
         const want = path.resolve(String(u.searchParams.get('p') || '')), low = want.toLowerCase();
         const roots = [UCFG.saveRoot, path.join(os.homedir(), '.codex', 'generated_images'), WIN && !UCFG.saveRoot ? 'D:\\미리캔버스' : '', !UCFG.saveRoot ? path.join(os.homedir(), 'Downloads', 'Leewooyeon') : ''].filter(Boolean).map(r => path.resolve(r).toLowerCase() + path.sep);
@@ -345,6 +347,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/codex/login') { codexLogin(); return send(res, 200, await codexState('')); }
       if (p === '/api/update/check') { UPD.check(); return send(res, 200, { ...UPD.state(), shell: !!process.env.SM_NO_WINDOW }); }
       if (p === '/api/update/seen') { UPD.seen(); return send(res, 200, { ok: true }); }
+      if (p === '/api/alpha') { const m = ['on', 'off'].includes(j.mode) ? j.mode : 'auto'; if (m !== (UCFG.alphaMode || 'auto')) { UCFG.alphaMode = m; saveUCFG(); log('alpha mode', m); if (ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } } return send(res, 200, { ok: true, mode: m }); }   /* 12-22 투명 PNG 받는 방식 */
       if (p === '/api/update/auto') { UCFG.autoUpdate = j.on !== false; saveUCFG(); if (UCFG.autoUpdate) UPD.check(); return send(res, 200, { ok: true, auto: UCFG.autoUpdate }); }
       if (p === '/api/db/set') { dbSet(j.path, j.data); return send(res, 200, { ok: true }); }
       if (p === '/api/db/delete') { dbDel(j.path); return send(res, 200, { ok: true }); }
