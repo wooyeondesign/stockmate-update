@@ -191,7 +191,7 @@ async function generate({ prompt, ratio = '1:1', n = 1, reference_images = [], i
   const wantCut = (list ? list.some(it => it && it.save_to) : false) || !!save_to;   /* 투명 PNG 세트(화면은 투명 PNG일 때만 save_to 를 보낸다) */
   /* 받는 방식(설정 '투명 PNG 받는 방식', 서버가 SM_ALPHA_MODE 로 알려 줌): auto = Python 이 없을 때만 투명으로(있으면 검증된 마젠타), on = 늘 투명으로(시험), off = 늘 마젠타 */
   const aMode = process.env.SM_ALPHA_MODE || 'auto', pyOk = process.env.SM_PY_OK ? process.env.SM_PY_OK === '1' : !(path.isAbsolute(PY) && !fs.existsSync(PY));
-  const ALPHA = wantCut && !keep_bg && engine !== 'gemini' && aMode !== 'off' && (aMode === 'on' || !pyOk) && await codexAlpha(CODEX_JS);
+  const ALPHA = wantCut && !keep_bg && engine !== 'gemini' && aMode !== 'off' && (aMode === 'on' || !pyOk || PY_BROKEN) && await codexAlpha(CODEX_JS);
   const bgNote = keep_bg ? '\n\nFINAL RULE: this is a complete image with its own real background or scene; paint the background exactly as described above (do not make it plain white, do not make it transparent).' : ALPHA && wantCut
     ? '\n\nFINAL RULE, overrides everything above (including any white-background, magenta or green rule, and any attached image that shows a white or coloured background): every image is a cutout with a truly transparent background. Call the image tool with transparent_background set to true for every image. Only the subject is painted; everything around it and every see-through gap inside the drawing (between arms and body, between legs, inside a handle, loop or frame) is transparent. White and light parts of the subject (skin, clothes, eyes, highlights) stay solid and fully opaque. No background colour, no backdrop shape, no checkerboard pattern, no frame.'
     : keyBg
@@ -301,25 +301,65 @@ function alphaTidy(src, dst, fill) {
   }
   try { pngWriteRGBA(dst, W, H, px); return true; } catch { return false; }
 }
+/* 12-24 Python 배경 지우기가 실패했을 때 마젠타(#FF00FF) 바탕을 Node 로 지운다(분홍 바탕이 그대로 남는 것보다 낫다).
+   둘레의 80% 이상이 마젠타일 때만: 마젠타에 가까운 곳은 투명, 그 둘레 2px 은 마젠타를 섞은 정도만큼 반투명 + 분홍 기 빼기. 크기는 원본 그대로. 실패하면 false */
+let PY_BROKEN = false;   /* 이번 실행에서 배경 지우기(Python)가 한 번이라도 실패했으면, 자동 모드의 다음 세트는 Codex 에 처음부터 투명으로 받는다 */
+const magK = (r, g, b) => Math.max(0, Math.min(r, b) - g - Math.abs(r - b) * 0.5) / 255;   /* 마젠타다움 0~1 */
+function keyMagenta(src, dst) {
+  const im = pngRead(src); if (!im || (im.ch !== 3 && im.ch !== 4)) return false;
+  const { W, H, ch, px } = im, N = W * H, out = Buffer.alloc(N * 4);
+  for (let i = 0; i < N; i++) { out[i * 4] = px[i * ch]; out[i * 4 + 1] = px[i * ch + 1]; out[i * 4 + 2] = px[i * ch + 2]; out[i * 4 + 3] = ch === 4 ? px[i * ch + 3] : 255; }
+  const k = i => magK(out[i * 4], out[i * 4 + 1], out[i * 4 + 2]);
+  let bd = 0, bm = 0; for (let x = 0; x < W; x += 2) for (const y of [0, H - 1]) { bd++; if (k(y * W + x) > 0.55) bm++; } for (let y = 0; y < H; y += 2) for (const x of [0, W - 1]) { bd++; if (k(y * W + x) > 0.55) bm++; }
+  if (!bd || bm / bd < 0.8) return false;
+  const bg = new Uint8Array(N); for (let i = 0; i < N; i++) if (k(i) > 0.55) bg[i] = 1;   /* 안쪽 틈(가방 손잡이 안 등)의 마젠타도 바탕 */
+  const near = new Uint8Array(N); for (let i = 0; i < N; i++) { if (bg[i]) continue; const x = i % W, y = (i - x) / W;
+    for (let dy = -2; dy <= 2 && !near[i]; dy++) for (let dx = -2; dx <= 2; dx++) { const xx = x + dx, yy = y + dy; if (xx >= 0 && yy >= 0 && xx < W && yy < H && bg[yy * W + xx]) { near[i] = 1; break; } } }
+  for (let i = 0; i < N; i++) {
+    if (bg[i]) { out[i * 4 + 3] = 0; continue; }
+    if (!near[i]) continue;
+    /* 경계: 가까운 안쪽 그림 색 F 와 마젠타 K 사이에서 이 점이 어디쯤인지로 알파를 구하고, 색은 F 로(분홍·검은 테 없이) */
+    const x = i % W, y = (i - x) / W; let fr = 0, fg = 0, fb = 0, fn = 0;
+    for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue; const j = yy * W + xx; if (bg[j] || near[j]) continue; fr += out[j * 4]; fg += out[j * 4 + 1]; fb += out[j * 4 + 2]; fn++; }
+    const r0 = out[i * 4], g0 = out[i * 4 + 1], b0 = out[i * 4 + 2];
+    let a, F;
+    if (fn) { F = [fr / fn, fg / fn, fb / fn]; const d = [F[0] - 255, F[1], F[2] - 255], dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+      a = dd > 900 ? ((r0 - 255) * d[0] + g0 * d[1] + (b0 - 255) * d[2]) / dd : 1 - Math.min(1, k(i) / 0.55); }
+    else { a = 1 - Math.min(1, k(i) / 0.55); F = null; }
+    a = Math.max(0, Math.min(1, a)); if (a > 0.97) continue; if (a < 0.04) { out[i * 4 + 3] = 0; continue; }
+    if (F) { out[i * 4] = Math.round(F[0]); out[i * 4 + 1] = Math.round(F[1]); out[i * 4 + 2] = Math.round(F[2]); }
+    else { out[i * 4] = Math.max(0, Math.min(255, Math.round((r0 - 255 * (1 - a)) / a))); out[i * 4 + 2] = Math.max(0, Math.min(255, Math.round((b0 - 255 * (1 - a)) / a))); out[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(g0 / a))); }
+    out[i * 4 + 3] = Math.round(out[i * 4 + 3] * a);
+  }
+  try { pngWriteRGBA(dst, W, H, out); return true; } catch { return false; }
+}
+/* 배경 지우기가 안 될 때 Node 로 살리기: Codex 가 투명으로 줬으면 다듬기, 마젠타 바탕이면 Node 로 지우기, 둘 다 아니면 원본 그대로. 결과의 alpha/keyed 를 돌려준다 */
+function nodeRescue(srcFile, full, fill) {
+  const al = pngClear(srcFile) === true; if (al && alphaTidy(srcFile, full, fill)) return { alpha: true };
+  if (!al && keyMagenta(srcFile, full)) return { alpha: true, keyed: true };
+  fs.copyFileSync(srcFile, full); return al ? { alpha: true } : {};
+}
 function processSave(srcFile, { root, dir, name, size, holes, fill, bake, lock }) {
   const folder = safeDir(dir, root), file = clean(name).replace(/[\/]/g, '_') || `image_${Date.now()}.png`;
   fs.mkdirSync(folder, { recursive: true });
   const full = path.join(folder, file), tmp = full + '.part';
   return new Promise((resolve, reject) => {
     if (path.isAbsolute(PY) && !fs.existsSync(PY)) {   /* 12-22 Python 이 없는 PC: 투명으로 받은 그림은 Node 로 다듬어 저장(실패 아님), 아니면 원본 그대로 + 이유 */
-      try { const al = pngClear(srcFile) === true; if (!(al && alphaTidy(srcFile, full, fill))) fs.copyFileSync(srcFile, full);
-        if (!al) process.stderr.write(`process_png failed: no python (${PY})\n`);
-        return resolve({ file: full, folder, processed: false, note: '그림 다듬기 도구(Python)가 없어요', ...(al ? { alpha: true } : {}) }); } catch (e) { return reject(e); }
+      try { const r = nodeRescue(srcFile, full, fill); PY_BROKEN = true;
+        if (!r.alpha) process.stderr.write(`process_png failed: no python (${PY})\n`); else if (r.keyed) process.stderr.write(`process_png skipped: no python, magenta keyed by node\n`);
+        return resolve({ file: full, folder, processed: false, note: '그림 다듬기 도구(Python)가 없어요', ...r }); } catch (e) { return reject(e); }
     }
-    const ch = spawn(PY, [PROC, srcFile, tmp, String(size || 2048), fill ? 'fill' : holes ? 'holes' : 'auto'], { windowsHide: true });
+    const ch = spawn(PY, [PROC, srcFile, tmp, String(size || 2048), fill ? 'fill' : holes ? 'holes' : 'auto'], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } });
     let err = ''; ch.stderr.on('data', d => { err += d; });
     ch.on('error', e => { try { process.stderr.write(`process_png spawn failed py=${PY} ${String((e && e.message) || e).slice(0, 200)}\n`); } catch { }
-      if (pngClear(srcFile) === true) { try { if (!alphaTidy(srcFile, full, fill)) fs.copyFileSync(srcFile, full); return resolve({ file: full, folder, processed: false, alpha: true, note: 'no python' }); } catch { } }   /* Python 이 없어도 Codex 가 투명으로 준 그림은 Node 로 다듬어 쓴다 */
+      PY_BROKEN = true; try { const r = nodeRescue(srcFile, full, fill); if (r.alpha) return resolve({ file: full, folder, processed: false, note: 'no python', ...r }); fs.rmSync(full, { force: true }); } catch { }   /* Python 이 없어도 Codex 가 투명으로 준 그림은 다듬고, 마젠타 바탕은 Node 로 지운다 */
       reject(Object.assign(new Error('그림 다듬기 도구(Python)를 켜지 못했어요'), { cause: e })); });
     ch.on('close', code => {
       if (code !== 0 || !fs.existsSync(tmp)) {  // 파이썬이 안 되면 원본 그대로라도 저장. 이유는 기록(log.txt 의 engine!)에 남긴다(12-22 배경이 분홍으로 남은 사례: 이유가 어디에도 없었다)
-        try { process.stderr.write(`process_png failed code=${code} py=${PY} ${String(err).trim().split(/\r?\n/).slice(-2).join(' | ').slice(0, 300)}\n`); } catch { }
-        try { const al = pngClear(srcFile) === true; if (!(al && alphaTidy(srcFile, full, fill))) fs.copyFileSync(srcFile, full); return resolve({ file: full, folder, processed: false, note: err.slice(0, 160), ...(al ? { alpha: true } : {}) }); } catch (e) { return reject(e); }
+        const why = String(err).trim().split(/\r?\n/).slice(-2).join(' | ');   /* 이유는 마지막 줄에 있다(앞은 Traceback 과 파일 경로) */
+        try { process.stderr.write(`process_png failed code=${code} py=${PY} ${why.slice(0, 300)}\n`); } catch { }
+        PY_BROKEN = true; try { fs.rmSync(tmp, { force: true }); } catch { }
+        try { const r = nodeRescue(srcFile, full, fill); if (r.keyed) process.stderr.write(`process_png rescued: magenta keyed by node\n`); return resolve({ file: full, folder, processed: false, note: why.slice(0, 160), ...r }); } catch (e) { return reject(e); }
       }
       let lockRep = null;   /* 색 장부 맞추기 결과: {snapped:[[원래 색, 장부 색, 차이]], off:[장부 밖 색]} */
       const finish = baked => { try { fs.rmSync(full, { force: true }); fs.renameSync(tmp, full); resolve({ file: full, folder, processed: true, ...(baked ? { baked: true } : {}), ...(baked && lockRep ? { lock: lockRep } : {}) }); } catch (e) { reject(e); } };
@@ -570,7 +610,7 @@ Do not draw any text, letters, numbers, logos, watermarks, labels, people or han
           let dst = path.join(folder, nm);
           const asJpg = /\.jpe?g$/i.test(nm);
           if (asJpg || Number(o.size) > 0) {   /* 2026-12-16 스톡 규격 저장: 이름이 .jpg면 사진 파일(JPG 품질 95), size가 오면 .png도 그 크기로(긴 변 2560px·4MP 이상까지 단계적으로 키움). Python이 안 되면 원본 PNG 그대로 */
-            const made = await new Promise(res => { let ch; try { ch = spawn(PY, [PROC, src, dst + '.part', String(Number(o.size) || 2560), asJpg ? 'plain:jpg' : 'plain:png'], { windowsHide: true }); } catch { return res(false); } const t = setTimeout(() => { try { ch.kill(); } catch { } res(false); }, 60000); ch.on('error', () => { clearTimeout(t); res(false); }); ch.on('close', c => { clearTimeout(t); res(c === 0 && fs.existsSync(dst + '.part')); }); });
+            const made = await new Promise(res => { let ch; try { ch = spawn(PY, [PROC, src, dst + '.part', String(Number(o.size) || 2560), asJpg ? 'plain:jpg' : 'plain:png'], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } }); } catch { return res(false); } const t = setTimeout(() => { try { ch.kill(); } catch { } res(false); }, 60000); ch.on('error', () => { clearTimeout(t); res(false); }); ch.on('close', c => { clearTimeout(t); res(c === 0 && fs.existsSync(dst + '.part')); }); });
             if (made) { fs.rmSync(dst, { force: true }); fs.renameSync(dst + '.part', dst); } else { try { fs.rmSync(dst + '.part', { force: true }); } catch { } dst = dst.replace(/\.jpe?g$/i, '.png'); if (path.resolve(dst).toLowerCase() !== low) fs.copyFileSync(src, dst); }
           }
           else if (path.resolve(dst).toLowerCase() !== low) fs.copyFileSync(src, dst);

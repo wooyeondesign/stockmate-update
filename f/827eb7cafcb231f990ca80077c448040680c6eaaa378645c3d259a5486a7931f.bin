@@ -1,6 +1,12 @@
 """Codex가 만든 그림을 미캔 업로드용으로 정리: 가장자리에서 이어진 흰(단색) 배경만 투명하게 + 2048px로 키워 PNG 저장.
 사용: python process_png.py <원본> <저장 경로> [크기]"""
 import sys
+# 12-24 한글 경로를 print 하다가 Windows 기본 글자표(cp1252 등)에서 UnicodeEncodeError 로 끝나면, 그림은 다 만들어 놓고도 실패(code=1)로 보고돼 분홍 원본이 저장됐다 → 출력은 늘 UTF-8
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 from collections import deque
 from PIL import Image
 
