@@ -1,0 +1,89 @@
+# 아이콘 다듬기 (2026-12-30, 그림체 '단순한 아이콘'): 배경을 지운 정사각 PNG를 받아 아이콘답게 다듬는다.
+#   python icon_polish.py <in.png> <out.png> '<json>'      json: {"colors":["#1c1c1e"], "flat":true, "sharp":false}
+#   1) 거의 대칭인 그림은 좌우(와 위아래)를 완전한 대칭으로 맞추고, 대칭축을 판의 가운데로 옮긴다
+#   2) 가장자리의 잔 울퉁불퉁함을 고르게 펴서 선과 곡선을 매끈하게 한다
+#   3) 색은 정해 준 값(한 색 또는 두 색)으로 정확히 칠한다. 그라데이션(flat=false)은 색을 그대로 두고 가장자리에 묻은 바탕색만 걷어 낸다
+# 그림을 새로 그리지 않는다: 원래 모양을 평균 내고 고르게 할 뿐이라, 대칭이 아닌 그림(돋보기·장바구니)은 모양이 그대로다.
+import sys, json
+import numpy as np
+from PIL import Image, ImageFilter
+
+def hexrgb(h):
+    h = str(h).strip().lstrip('#'); return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+def blur(a, r):   # a: float 0..1 배열
+    return np.asarray(Image.fromarray(np.clip(a * 255, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(r)), dtype=np.float32) / 255.0
+
+def shift(a, dx, dy):   # 빈 곳은 0으로 채우며 민다
+    out = np.zeros_like(a); H, W = a.shape[:2]
+    xs, xd = (slice(0, W - dx), slice(dx, W)) if dx >= 0 else (slice(-dx, W), slice(0, W + dx))
+    ys, yd = (slice(0, H - dy), slice(dy, H)) if dy >= 0 else (slice(-dy, H), slice(0, H + dy))
+    out[yd, xd] = a[ys, xs]; return out
+
+def sym_axis(m, horizontal=False):
+    """m: 0..1 마스크. 가장 잘 맞는 대칭축과 그때의 겹침(0..1)을 돌려준다. 작게 줄여서 찾는다."""
+    H, W = m.shape; k = max(1, W // 256)
+    s = np.asarray(Image.fromarray((m * 255).astype(np.uint8)).resize((W // k, H // k), Image.BOX), dtype=np.float32) / 255.0
+    s = blur(s, 1.6)
+    if horizontal: s = s.T
+    if s.sum() < 1: return None, 0.0
+    cols = np.where(s.max(axis=0) > 0.2)[0]; c0 = (cols[0] + cols[-1]) / 2.0
+    best = (0.0, c0)
+    for off in np.arange(-4, 4.01, 0.5):
+        c = c0 + off; f = s[:, ::-1]; d = int(round(2 * c - (s.shape[1] - 1)))   # 뒤집은 뒤 d칸 밀면 축 c에 대한 거울상
+        g = shift(f, d, 0); sc = float(np.minimum(s, g).sum() / max(1e-6, np.maximum(s, g).sum()))
+        if sc > best[0]: best = (sc, c)
+    return (best[1] + 0.5) * k - 0.5, best[0]
+
+def mirror(a, axis, horizontal=False):
+    if horizontal: return mirror(a.T, axis).T
+    W = a.shape[1]; return shift(a[:, ::-1], int(round(2 * axis - (W - 1))), 0)
+
+def main():
+    src, dst = sys.argv[1], sys.argv[2]; opt = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+    im = Image.open(src).convert('RGBA'); W, H = im.size
+    if W != H:   # 정사각 판으로(가운데에 놓는다)
+        S0 = max(W, H); c = Image.new('RGBA', (S0, S0), (0, 0, 0, 0)); c.paste(im, ((S0 - W) // 2, (S0 - H) // 2)); im = c; W = H = S0
+    arr = np.asarray(im, dtype=np.float32); A = arr[..., 3] / 255.0; RGB = arr[..., :3]
+    if A.sum() < 50: im.save(dst, 'PNG', dpi=(120, 120), optimize=True); print(json.dumps({'polished': False, 'why': 'empty'})); return
+    cols = [hexrgb(c) for c in (opt.get('colors') or []) if isinstance(c, str) and len(c.strip().lstrip('#')) == 6][:2]
+    flat = bool(opt.get('flat', True)) and len(cols) >= 1
+    r = max(2.0, W * (0.0022 if opt.get('sharp') else 0.0036))   # 고르게 펴는 세기: 판 너비의 0.36%(각진 모서리는 덜)
+    rep = {'polished': True, 'sym': ''}
+    if flat:
+        if len(cols) == 1: M = [A]
+        else:   # 두 색: 가까운 색 쪽으로 나눈다
+            d = [((RGB - np.array(c, dtype=np.float32)) ** 2).sum(axis=2) for c in cols]; lab = d[1] < d[0]; M = [A * (~lab), A * lab]
+        ax, sc = sym_axis(A); ay, sy = sym_axis(A, True)
+        TH = float(opt.get('symAt', 0.93))
+        def lop(axis, hor):   # 한쪽에만 있는 덩어리가 얼마나 큰가(0..1): 어긋난 선은 가늘어서 작게, 굴뚝·배지 같은 덩어리는 크게 나온다
+            return float(blur(np.abs(A - mirror(A, axis, hor)), W * 0.012).max())
+        lx = lop(ax, False) if sc >= TH else 1.0; ly = lop(ay, True) if sy >= TH else 1.0
+        rep['lop'] = [round(lx, 3), round(ly, 3)]
+        if sc >= TH and lx < 0.5: M = [(m + mirror(m, ax)) / 2 for m in M]; rep['sym'] += 'x'
+        if sy >= TH and ly < 0.5: M = [(m + mirror(m, ay, True)) / 2 for m in M]; rep['sym'] += 'y'
+        if 'x' in rep['sym']: dx = int(round((W - 1) / 2 - ax)); M = [shift(m, dx, 0) for m in M]   # 대칭축을 판 가운데로
+        if 'y' in rep['sym'] and 'x' in rep['sym']: dy = int(round((H - 1) / 2 - ay)); M = [shift(m, 0, dy) for m in M]
+        rep['symScore'] = [round(sc, 3), round(sy, 3)]
+        B = [blur(m, r) for m in M]; T = np.clip(sum(B), 0, 1)
+        k = r * 2.5066 / 1.5   # 흐린 가장자리를 1.5픽셀 폭의 또렷한 경계로
+        alpha = np.clip((T - 0.5) * k + 0.5, 0, 1)
+        out = np.zeros((H, W, 4), dtype=np.float32)
+        if len(cols) == 1: out[..., :3] = np.array(cols[0], dtype=np.float32)
+        else: pick = (B[1] > B[0])[..., None]; out[..., :3] = np.where(pick, np.array(cols[1], dtype=np.float32), np.array(cols[0], dtype=np.float32))
+        out[..., 3] = alpha * 255
+    else:
+        # 그라데이션: 색은 그대로. 가장자리 3픽셀 안쪽의 색을 바깥으로 번지게 해 바탕색(분홍) 물이 든 테두리를 덮고, 투명 경계만 고르게 한다
+        solid = (A > 0.985).astype(np.float32); inner = blur(solid, 3.0) > 0.98
+        C = RGB * inner[..., None]; Wt = inner.astype(np.float32)
+        for _ in range(10):
+            n = sum(shift(Wt, dx, dy) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))); s = sum(np.stack([shift(C[..., i], dx, dy) for i in range(3)], axis=2) for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+            new = (Wt == 0) & (n > 0); C[new] = s[new] / n[new][:, None]; Wt[new] = 1
+        C[Wt == 0] = RGB[Wt == 0]
+        rr = max(1.5, r * 0.6); T = blur(A, rr); k = rr * 2.5066 / 1.5; alpha = np.clip((T - 0.5) * k + 0.5, 0, 1)
+        out = np.dstack([C, alpha * 255])
+    Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), 'RGBA').save(dst, 'PNG', dpi=(120, 120), optimize=True)
+    print(json.dumps(rep))
+
+if __name__ == '__main__':
+    main()

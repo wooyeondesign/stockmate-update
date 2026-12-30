@@ -274,7 +274,9 @@ if _paper:
 # 여백 최소화: 그림이 있는 부분에 딱 맞게 자르기 (미캔 심사 AI가 여백을 반려함) — 정사각형으로 맞추지 않음
 alpha = im.getchannel("A").point(lambda a: 255 if a > 10 else 0)
 box = alpha.getbbox()
-if box and (box[2] - box[0]) * (box[3] - box[1]) < W * H * 0.995:
+# 2026-12-30 아이콘(그림체 '단순한 아이콘'): 다섯째 값이 canvas 면 자르지 않는다. 세트의 모든 아이콘이 같은 정사각 판과 같은 여백을 쓰게.
+KEEP_CANVAS = len(sys.argv) > 5 and sys.argv[5] == "canvas"
+if box and not KEEP_CANVAS and (box[2] - box[0]) * (box[3] - box[1]) < W * H * 0.995:
     pad = 2
     box = (max(0, box[0] - pad), max(0, box[1] - pad), min(W, box[2] + pad), min(H, box[3] + pad))
     im = im.crop(box)

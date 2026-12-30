@@ -339,7 +339,7 @@ function nodeRescue(srcFile, full, fill) {
   if (!al && keyMagenta(srcFile, full)) return { alpha: true, keyed: true };
   fs.copyFileSync(srcFile, full); return al ? { alpha: true } : {};
 }
-function processSave(srcFile, { root, dir, name, size, holes, fill, bake, lock }) {
+function processSave(srcFile, { root, dir, name, size, holes, fill, bake, lock, icon }) {
   const folder = safeDir(dir, root), file = clean(name).replace(/[\/]/g, '_') || `image_${Date.now()}.png`;
   fs.mkdirSync(folder, { recursive: true });
   const full = path.join(folder, file), tmp = full + '.part';
@@ -349,7 +349,7 @@ function processSave(srcFile, { root, dir, name, size, holes, fill, bake, lock }
         if (!r.alpha) process.stderr.write(`process_png failed: no python (${PY})\n`); else if (r.keyed) process.stderr.write(`process_png skipped: no python, magenta keyed by node\n`);
         return resolve({ file: full, folder, processed: false, note: '그림 다듬기 도구(Python)가 없어요', ...r }); } catch (e) { return reject(e); }
     }
-    const ch = spawn(PY, [PROC, srcFile, tmp, String(size || 2048), fill ? 'fill' : holes ? 'holes' : 'auto'], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } });
+    const ch = spawn(PY, [PROC, srcFile, tmp, String(size || 2048), fill ? 'fill' : holes ? 'holes' : 'auto', ...(icon ? ['canvas'] : [])], {   /* 12-30 아이콘은 자르지 않는다(정사각 판 그대로) */ windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } });
     let err = ''; ch.stderr.on('data', d => { err += d; });
     ch.on('error', e => { try { process.stderr.write(`process_png spawn failed py=${PY} ${String((e && e.message) || e).slice(0, 200)}\n`); } catch { }
       PY_BROKEN = true; try { const r = nodeRescue(srcFile, full, fill); if (r.alpha) return resolve({ file: full, folder, processed: false, note: 'no python', ...r }); fs.rmSync(full, { force: true }); } catch { }   /* Python 이 없어도 Codex 가 투명으로 준 그림은 다듬고, 마젠타 바탕은 Node 로 지운다 */
@@ -365,6 +365,19 @@ function processSave(srcFile, { root, dir, name, size, holes, fill, bake, lock }
       const finish = baked => { try { fs.rmSync(full, { force: true }); fs.renameSync(tmp, full); resolve({ file: full, folder, processed: true, ...(baked ? { baked: true } : {}), ...(baked && lockRep ? { lock: lockRep } : {}) }); } catch (e) { reject(e); } };
       /* 2026-12-16 선이 또렷한 PNG로 다시 굽기(vectorize.py --bake): 화면이 '플랫하고 단순한 그림체'라고 알려 준 요소만(save_to.bake). 손그림·수채화는 절대 굽지 않는다. 작은 원본을 키우며 생긴 뭉개진 선과 면 얼룩을 벡터로 딴 모양으로 다시 칠한다.
          질감·그라데이션이 있는 그림은 스스로 건너뛰고(원본과 다르면 안 바꿈), 실패해도 지금 파일 그대로 저장한다. */
+      /* 2026-12-30 그림체 '단순한 아이콘'(save_to.icon): 다시 굽기 대신 아이콘 다듬기(icon_polish.py: 대칭 맞추기 · 가장자리 고르기 · 정한 색으로 칠하기). 실패하면 지금 파일 그대로 저장한다 */
+      if (icon && typeof icon === 'object' && process.env.SM_ICON !== '0') {
+        const ik = tmp + '.ico'; let io = '', idone = false, it = null;
+        const iend = ok => { if (idone) return; idone = true; clearTimeout(it); let rep = null;
+          if (ok) { try { rep = JSON.parse(io.trim().split('\n').pop()); fs.rmSync(tmp, { force: true }); fs.renameSync(ik, tmp); } catch { ok = false; } }
+          try { fs.rmSync(ik, { force: true }); } catch { }
+          try { fs.rmSync(full, { force: true }); fs.renameSync(tmp, full); resolve({ file: full, folder, processed: true, ...(ok && rep ? { icon: rep } : {}) }); } catch (e) { reject(e); } };
+        const cols = (Array.isArray(icon.colors) ? icon.colors : []).map(h => String(h || '').trim()).filter(h => /^#[0-9a-f]{6}$/i.test(h)).slice(0, 2);
+        let ip; try { ip = spawn(PY, [path.join(path.dirname(PROC), 'icon_polish.py'), tmp, ik, JSON.stringify({ colors: cols, flat: icon.flat !== false, sharp: !!icon.sharp })], { windowsHide: true, env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' } }); } catch { return finish(false); }
+        it = setTimeout(() => { try { ip.kill(); } catch { } iend(false); }, 120000);
+        ip.stdout.on('data', d => { io += d; }); ip.on('error', () => iend(false)); ip.on('close', c => iend(c === 0 && fs.existsSync(ik)));
+        return;
+      }
       if (!fill || bake !== true || process.env.SM_BAKE === '0') return finish(false);
       const bk = tmp + '.bake'; let out = '', done = false; const end = ok => { if (done) return; done = true; clearTimeout(t); if (ok) { try { fs.rmSync(tmp, { force: true }); fs.renameSync(bk, tmp); } catch { ok = false; } } try { fs.rmSync(bk, { force: true }); fs.rmSync(bk + '.part', { force: true }); } catch { } finish(ok); };
       const hexes = (Array.isArray(lock) ? lock : []).map(h => String(h || '').trim().toUpperCase()).filter(h => /^#[0-9A-F]{6}$/.test(h)).slice(0, 12);   /* 2026-12-16 색 장부: 구울 때 면 색을 장부의 값으로 정확히 맞춘다 */
