@@ -1318,6 +1318,7 @@ body{word-break:keep-all;overflow-wrap:break-word}
 body.cstuck .composer .chead,body.cstuck .composer .crow.fld{display:none}
 body.cstuck .composer{padding-top:10px;padding-bottom:10px}
 @media(max-width:900px){.lbbody{grid-template-rows:max-content max-content;align-content:start}.lbstage{min-height:max-content}}
+#lbNote{min-height:72px}
 .tile .tools button.svgb{width:auto;padding:0 11px;border-radius:17px;font-size:11.5px;font-weight:600;letter-spacing:.02em}
 .nxc .nxbt{display:flex;gap:6px;flex-wrap:wrap;align-self:flex-start;margin-top:4px}.nxc .nxbt .btn{margin-top:0}
 .cres .btn.sm{margin-left:auto}
@@ -3046,9 +3047,10 @@ document.addEventListener('click',e=>{const t=e.target.closest&&e.target.closest
   if(ds.icopick)setPreset(true);else{S.icon={v:ds.icov};remember('sm-icon',JSON.stringify(S.icon));renderChatbar()}
   const h=$('#menuHost');if(h.dataset.kind==='my'){const m=h.querySelector('.menu'),st=m?m.scrollTop:0;closeMenu();openMenu('my',$('#myBtn'));const m2=h.querySelector('.menu');if(m2){m2.style.animation='none';m2.scrollTop=st}}});
 /* ---------- 스크롤하면 입력칸 접기 · SVG 받기(2026-12-30) ---------- */
-(()=>{let on=false;const f=()=>{const y=window.scrollY,a=document.activeElement,typing=a&&a.id==='q';const want=S.tab==='make'&&!typing&&(on?y>70:y>200);if(want!==on){on=want;document.body.classList.toggle('cstuck',on)}};
-  window.addEventListener('scroll',f,{passive:true});document.addEventListener('focusin',f);document.addEventListener('click',()=>setTimeout(f,0))})();
+(()=>{let on=false;const f=()=>{const y=window.scrollY||document.body.scrollTop||0,a=document.activeElement,typing=a&&a.id==='q';const want=S.tab==='make'&&!typing&&(on?y>70:y>200);if(want!==on){on=want;document.body.classList.toggle('cstuck',on)}};
+  document.addEventListener('scroll',f,{passive:true,capture:true});document.addEventListener('focusin',f);document.addEventListener('click',()=>setTimeout(f,0))})();
 const SVGDL={busy:''};
+const ROLE_KO={main:'주색',support:'보조색',accent:'포인트',neutral:'바탕색',line:'선',tint:'옅은 면',to:'끝 색',base:'바탕색',skin:'피부',hair:'머리'};const roleKo=r=>{const k=String(r||'').trim().toLowerCase();return ROLE_KO[k]||String(r).slice(0,8)};
 const svgClean=n=>String(n||'image.svg').replace(/[\\/:*?"<>|\s]+/g,'_');
 async function svgText(x){const d=pl(await call({svg_read:{root:x.root,dir:x.dir,name:x.name}},40000));if(!d||!d.svg)throw {message:d&&d.tooBig?'파일이 커서 여기서는 받지 못해요. 폴더에서 꺼내 주세요.':'SVG 파일을 찾지 못했어요. 다시 뽑아 주세요.'};return String(d.svg)}
 function svgOfRun(run,only){const out=[];if(!run||!run.save)return out;for(const s of run.sides||[])(s.imgs||[]).forEach((im,i)=>{if(im&&im.svg&&im.svg.name&&(only?only.has(run.id+'|'+s.key+'|'+i):!im.out))out.push({root:sroot(run),dir:sdir(run)+(im.svg.sub?'/'+im.svg.sub:''),name:im.svg.name})});return out}
@@ -3204,7 +3206,7 @@ const hexN=h=>{h=String(h||'').trim();if(/^#[0-9a-f]{3}$/i.test(h))h='#'+h.slice
 const palImgs=run=>{const L=[];run.sides.forEach(s=>s.imgs.forEach((im,i)=>{if(im&&im.raw&&!im.del&&!im.out)L.push({key:s.key,i})}));return L};
 function lockChip(run){let n=0;const off=new Set();(run.sides||[]).forEach(s=>(s.imgs||[]).forEach(im=>{if(im&&im.lock&&!im.del){n++;(im.lock.off||[]).forEach(h=>off.add(h))}}));if(!n)return '';const o=[...off].slice(0,5);return `<span class="pc" title="플랫 그림은 저장할 때 면 색을 위 색 값으로 정확히 맞춰요">색 값 고정 ${n}장</span>`+(o.length?`<span class="pc" title="그림에서 발견된, 색 목록에 없는 색이에요. 색 바꾸기에서 목록에 넣거나 그 장을 다시 그려 주세요">목록 밖 색 ${o.map(h=>`<i style="background:${esc(h)}"></i>`).join('')}</span>`:'')}
 function palEdHtml(run){const E=S.palEd[run.id];if(!E)return '';const rid=esc(run.id),n=palImgs(run).length;
-  return `<div class="paled" data-paled="${rid}"><h4>세트 색 바꾸기</h4><div class="sws">${E.map((c,k)=>`<div class="sw"><label style="background:${hexN(c.hex)}"><input type="color" value="${hexN(c.hex)}" data-palc="${rid}|${k}" aria-label="${k+1}번째 색"></label>${E.length>1?`<button type="button" class="rm" data-palrm="${rid}|${k}" aria-label="${k+1}번째 색 빼기">✕</button>`:''}<input type="text" class="hexin" value="${esc(hexN(c.hex).toUpperCase())}" data-palhex="${rid}|${k}" maxlength="12" spellcheck="false" autocomplete="off" autocapitalize="characters" inputmode="text" aria-label="${k+1}번째 색 코드" title="눌러서 색 코드를 직접 적어요 (예: #238D82)">${c.role?`<span>${esc(String(c.role).slice(0,8))}</span>`:''}</div>`).join('')}${E.length<8?`<button type="button" class="add" data-paladd="${rid}" aria-label="색 추가">+</button>`:''}</div>
+  return `<div class="paled" data-paled="${rid}"><h4>세트 색 바꾸기</h4><div class="sws">${E.map((c,k)=>`<div class="sw"><label style="background:${hexN(c.hex)}"><input type="color" value="${hexN(c.hex)}" data-palc="${rid}|${k}" aria-label="${k+1}번째 색"></label>${E.length>1?`<button type="button" class="rm" data-palrm="${rid}|${k}" aria-label="${k+1}번째 색 빼기">✕</button>`:''}<input type="text" class="hexin" value="${esc(hexN(c.hex).toUpperCase())}" data-palhex="${rid}|${k}" maxlength="12" spellcheck="false" autocomplete="off" autocapitalize="characters" inputmode="text" aria-label="${k+1}번째 색 코드" title="눌러서 색 코드를 직접 적어요 (예: #238D82)">${c.role?`<span>${esc(roleKo(c.role))}</span>`:''}</div>`).join('')}${E.length<8?`<button type="button" class="add" data-paladd="${rid}" aria-label="색 추가">+</button>`:''}</div>
   <p class="small">동그라미를 눌러 색을 고르거나, 아래 색 코드를 눌러 #238D82처럼 직접 적어요. 이 색으로 세트 ${n}장을 모양은 그대로 두고 색만 바꿔 다시 그려요. 이전 판은 크게 보기에서 되돌릴 수 있어요.</p>
   <div class="acts"><button type="button" class="btn sm pri" data-palgo="${rid}"${n?'':' disabled'}>이 색으로 ${n}장 다시 그리기</button><button type="button" class="btn sm" data-palx="${rid}">닫기</button></div></div>`}
 const palHexOk=(v,full)=>{v=String(v||'').trim().replace(/^#/,'');if(!full&&/^[0-9a-f]{3}$/i.test(v))v=v.replace(/./g,'$&$&');return /^[0-9a-f]{6}$/i.test(v)?'#'+v.toUpperCase():''};

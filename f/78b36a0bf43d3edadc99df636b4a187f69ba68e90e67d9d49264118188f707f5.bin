@@ -60,8 +60,18 @@ def main():
             return float(blur(np.abs(A - mirror(A, axis, hor)), W * 0.012).max())
         lx = lop(ax, False) if sc >= TH else 1.0; ly = lop(ay, True) if sy >= TH else 1.0
         rep['lop'] = [round(lx, 3), round(ly, 3)]
-        if sc >= TH and lx < 0.5: M = [(m + mirror(m, ax)) / 2 for m in M]; rep['sym'] += 'x'
-        if sy >= TH and ly < 0.5: M = [(m + mirror(m, ay, True)) / 2 for m in M]; rep['sym'] += 'y'
+        def symz(M, axis, hor):
+            # 한 색: 모양을 거울상과 평균. 두 색: 둘째 색(포인트·옅은 면)의 자리도 대칭일 때만 색까지 평균 내고,
+            # 한쪽에만 찍힌 포인트(달력의 표시한 날 같은)는 모양만 대칭으로 맞추고 색 자리는 원래 그림 그대로 둔다(2026-12-30 실물: 포인트가 반대쪽과 섞여 테두리만 남던 것)
+            if len(M) == 1: return [(M[0] + mirror(M[0], axis, hor)) / 2]
+            b1 = blur(M[1], W * 0.004); b2 = blur(mirror(M[1], axis, hor), W * 0.004)
+            s1 = float(np.minimum(b1, b2).sum() / max(1e-6, np.maximum(b1, b2).sum())) if M[1].sum() > 1 else 1.0
+            rep.setdefault('colorSym', []).append(round(s1, 3))
+            if s1 >= 0.8: return [(m + mirror(m, axis, hor)) / 2 for m in M]
+            U = M[0] + M[1]; U2 = (U + mirror(U, axis, hor)) / 2; lab = blur(M[1], W * 0.006) > blur(M[0], W * 0.006)
+            return [U2 * (~lab), U2 * lab]
+        if sc >= TH and lx < 0.5: M = symz(M, ax, False); rep['sym'] += 'x'
+        if sy >= TH and ly < 0.5: M = symz(M, ay, True); rep['sym'] += 'y'
         if 'x' in rep['sym']: dx = int(round((W - 1) / 2 - ax)); M = [shift(m, dx, 0) for m in M]   # 대칭축을 판 가운데로
         if 'y' in rep['sym'] and 'x' in rep['sym']: dy = int(round((H - 1) / 2 - ay)); M = [shift(m, 0, dy) for m in M]
         rep['symScore'] = [round(sc, 3), round(sy, 3)]

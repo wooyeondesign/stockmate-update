@@ -9,8 +9,10 @@
     try { window.scrollTo = (...a) => document.body.scrollTo(...a); } catch { }
     /* 표지·종이 묶음·스프링·책갈피는 윗장(body) 밖, 그 위아래에 둔다 */
     const marks = el('nav', 'sk-marks'); marks.setAttribute('aria-label', '책갈피');
-    const names = { make: '만들기', style: '내 그림', gallery: '컬렉션' }, src = [...document.querySelectorAll('#tabs button[data-tab]')];
-    for (const s of src) { const b = el('button'); b.type = 'button'; b.dataset.tab = s.dataset.tab; const t = el('span'); t.textContent = names[s.dataset.tab] || s.textContent; b.append(t); b.setAttribute('aria-selected', s.getAttribute('aria-selected')); marks.append(b);
+    /* 2026-12-30 책갈피 이름을 윗줄 단계 메뉴와 같게(1 그림체 학습 · 2 이미지 만들기 · 3 파일 변환 · 4 제목·키워드 · 보관함). 1.4.23 에서는 예전 이름표를 그대로 써서 '내 그림'이 두 번 나오고 '4제목·키워드'가 붙어 보였다 */
+    const names = { 'style|style': ['1', '그림체학습'], 'make|': ['2', '이미지만들기'], 'style|conv': ['3', '파일변환'], 'kw|': ['4', '제목·키워드'], 'gallery|': ['', '보관함'], 'style|': ['', '내 그림'] }, src = [...document.querySelectorAll('#tabs button[data-tab]')];
+    for (const s of src) { const b = el('button'); b.type = 'button'; b.dataset.tab = s.dataset.tab; if (s.dataset.sub) b.dataset.sub = s.dataset.sub; const nm = names[s.dataset.tab + '|' + (s.dataset.sub || '')] || ['', s.textContent.trim()];
+      if (nm[0]) { const n = el('i'); n.textContent = nm[0]; b.append(n); } const t = el('span'); t.textContent = nm[1]; b.append(t); b.setAttribute('aria-label', (nm[0] ? nm[0] + '단계 ' : '') + s.textContent.trim().replace(/^[0-9]/, '')); b.setAttribute('aria-selected', s.getAttribute('aria-selected')); marks.append(b);
       new MutationObserver(() => b.setAttribute('aria-selected', s.getAttribute('aria-selected'))).observe(s, { attributes: true, attributeFilter: ['aria-selected'] });
       b.addEventListener('click', e => { e.stopPropagation(); s.click(); b.blur(); }); }
     /* 순서가 중요하다: 끌기 영역은 문서 순서대로 더하고 빼므로, 표지(끌기)가 body보다 먼저 와야 그 위의 화면(끌기 아님)이 눌린다 */

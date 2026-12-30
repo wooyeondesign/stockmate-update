@@ -24,6 +24,10 @@ html.sk .sk-marks{position:fixed;z-index:2;left:calc(100% - var(--pr) - 16px);to
 html.sk .sk-marks button{all:unset;box-sizing:border-box;cursor:pointer;width:62px;padding:13px 7px 13px 30px;border-radius:0 9px 9px 0;display:grid;place-items:center;background:#d9dce3;color:#1c1c1e;
   box-shadow:2px 3px 6px -3px rgb(20 30 60/.5),inset 0 1px 0 rgb(255 255 255/.4),inset -1px 0 0 rgb(0 0 0/.06);transform:translateX(-8px);transition:transform .28s cubic-bezier(.3,1.4,.5,1)}
 html.sk .sk-marks button span{writing-mode:vertical-rl;text-orientation:upright;font:600 12.5px/1 "Pretendard Variable",sans-serif;letter-spacing:.08em;white-space:nowrap}
+html.sk .sk-marks{gap:5px}html.sk .sk-marks button{padding-top:9px;padding-bottom:10px;gap:5px}html.sk .sk-marks button span{letter-spacing:.02em;font-size:12px}
+@media(max-height:740px){html.sk .sk-marks{top:calc(var(--pt) + 74px);gap:4px}html.sk .sk-marks button{padding-top:7px;padding-bottom:8px;gap:4px}html.sk .sk-marks button span{letter-spacing:0;font-size:11.5px}html.sk .sk-marks button i{width:15px;height:15px;font-size:10px}}
+html.sk .sk-marks button i{font:600 11px/1 "Pretendard Variable",sans-serif;font-style:normal;width:17px;height:17px;border-radius:50%;display:grid;place-items:center;background:rgb(255 255 255/.92);color:#007aff}
+html.sk .sk-marks button[aria-selected=true]{box-shadow:2px 3px 6px -3px rgb(20 30 60/.5),inset 0 1px 0 rgb(255 255 255/.4),inset -3px 0 0 #007aff}
 html.sk .sk-marks button:nth-child(1){background:#007aff;color:#fff}
 html.sk .sk-marks button:nth-child(2){background:#ffd60a}
 html.sk .sk-marks button:hover{transform:translateX(-4px)}
