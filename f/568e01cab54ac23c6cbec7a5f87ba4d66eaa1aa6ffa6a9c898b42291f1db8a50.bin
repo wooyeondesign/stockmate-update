@@ -284,7 +284,7 @@ const UPD = createUpdater({ DATA, log, isOn: () => UCFG.autoUpdate !== false });
 let okOnce = false;
 
 /* ---------- HTTP ---------- */
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.pdf': 'application/pdf' };
 let PORT = 0; let lastSeen = Date.now(); let hadWindow = false; const PAGES = new Set(), BYE = new Map();
 const body = (req, max = 64e6) => new Promise((res, rej) => { const a = []; let n = 0; req.on('data', d => { n += d.length; if (n > max) { rej(Object.assign(new Error('너무 커요'), { code: 'too_big' })); req.destroy(); } else a.push(d); }); req.on('end', () => res(Buffer.concat(a))); req.on('error', rej); });
 const send = (res, code, obj, head = {}) => { const b = Buffer.isBuffer(obj) ? obj : Buffer.from(typeof obj === 'string' ? obj : JSON.stringify(obj)); res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...head, 'Content-Length': b.length }); res.end(b); };
@@ -327,6 +327,12 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/python/install' && (WIN || process.env.SM_PYGET_MANIFEST)) {   /* 설치 때 Python 받기가 실패한 PC: 화면 단추로 전용 Python 을 받아 넣고, 다시 찾고, 그림 엔진을 새 Python 으로 다시 켠다 */
         if (PYJOB.state !== 'run') pyInstall(HERE, log).then(async jb => { if (jb.state !== 'done') return; const was = PYI.ok; await findPython(true); if (PYI.ok !== was && ENG.p) { const old = ENG.p; ENG.p = null; ENG.ready = null; try { old.kill(); } catch { } } }).catch(e => log('pyget', String(e && e.message || e)));
         return send(res, 200, { ...PYJOB });
+      }
+      if (p === '/api/manual' && req.method === 'POST') {   /* 설정의 '사용 설명서 열기'(1.4.25): 프로그램에 함께 든 설명서(ui/manual.pdf)를 그 PC의 기본 PDF 보기로 연다. 프로그램이 업데이트되면 설명서도 함께 바뀐다 */
+        const mf = path.join(UI, 'manual.pdf'); if (!fs.existsSync(mf)) return send(res, 404, { ok: false, err: '설명서 파일이 없어요.' });
+        if (process.env.SM_NO_WINDOW) return send(res, 200, { ok: true, opened: false });
+        try { if (WIN) spawn('cmd', ['/c', 'start', '', mf], { windowsHide: true, detached: true, stdio: 'ignore' }).on('error', () => { }).unref(); else spawn(MAC ? 'open' : 'xdg-open', [mf], { detached: true, stdio: 'ignore' }).on('error', () => { }).unref(); log('manual open'); return send(res, 200, { ok: true, opened: true }); }
+        catch (e) { return send(res, 200, { ok: true, opened: false }); }
       }
       if (p === '/api/pickdir' && req.method === 'POST' && MAC && !process.env.SM_NO_WINDOW) {   /* 맥 가벼운 모드: 브라우저 화면에는 폴더 고르기 창이 없어 맥의 폴더 고르기 창을 대신 띄운다 */
         const start = String(j.start || ''), def = start && fs.existsSync(start) && fs.statSync(start).isDirectory() ? ` default location (POSIX file ${JSON.stringify(start)})` : '';

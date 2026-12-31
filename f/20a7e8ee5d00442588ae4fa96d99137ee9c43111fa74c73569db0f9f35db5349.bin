@@ -10,7 +10,7 @@
     /* 표지·종이 묶음·스프링·책갈피는 윗장(body) 밖, 그 위아래에 둔다 */
     const marks = el('nav', 'sk-marks'); marks.setAttribute('aria-label', '책갈피');
     /* 2026-12-30 책갈피 이름을 윗줄 단계 메뉴와 같게(1 그림체 학습 · 2 이미지 만들기 · 3 파일 변환 · 4 제목·키워드 · 보관함). 1.4.23 에서는 예전 이름표를 그대로 써서 '내 그림'이 두 번 나오고 '4제목·키워드'가 붙어 보였다 */
-    const names = { 'style|style': ['1', '그림체학습'], 'make|': ['2', '이미지만들기'], 'style|conv': ['3', '파일변환'], 'kw|': ['4', '제목·키워드'], 'gallery|': ['', '보관함'], 'style|': ['', '내 그림'] }, src = [...document.querySelectorAll('#tabs button[data-tab]')];
+    const names = { 'style|': ['1', '내그림관리'], 'make|': ['2', '이미지만들기'], 'kw|': ['3', '업로드하기'], 'gallery|': ['', '보관함'] }, src = [...document.querySelectorAll('#tabs button[data-tab]')];
     for (const s of src) { const b = el('button'); b.type = 'button'; b.dataset.tab = s.dataset.tab; if (s.dataset.sub) b.dataset.sub = s.dataset.sub; const nm = names[s.dataset.tab + '|' + (s.dataset.sub || '')] || ['', s.textContent.trim()];
       if (nm[0]) { const n = el('i'); n.textContent = nm[0]; b.append(n); } const t = el('span'); t.textContent = nm[1]; b.append(t); b.setAttribute('aria-label', (nm[0] ? nm[0] + '단계 ' : '') + s.textContent.trim().replace(/^[0-9]/, '')); b.setAttribute('aria-selected', s.getAttribute('aria-selected')); marks.append(b);
       new MutationObserver(() => b.setAttribute('aria-selected', s.getAttribute('aria-selected'))).observe(s, { attributes: true, attributeFilter: ['aria-selected'] });

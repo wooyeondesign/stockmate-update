@@ -197,7 +197,11 @@ html.smflat .srow:has([data-svin="base"]){display:none}
     list.forEach((x, i) => { const li = document.createElement('li'); if (i >= 3) li.hidden = true; const tm = document.createElement('time'); tm.textContent = String(x.d || ''); if (x.d) tm.dateTime = String(x.d); const v = document.createElement('span'); v.className = 'v'; v.textContent = String(x.v); const t = document.createElement('span'); t.className = 't'; t.textContent = String(x.t); li.append(tm, v, t); ul.appendChild(li); });
     box.append(nh, ul);
     if (list.length > 3) { const more = document.createElement('button'); more.type = 'button'; more.className = 'more'; more.textContent = '이전 소식 더 보기'; more.setAttribute('aria-expanded', 'false'); more.onclick = () => { const open = more.getAttribute('aria-expanded') !== 'true'; more.setAttribute('aria-expanded', String(open)); [...ul.children].forEach((li, i) => { if (i >= 3) li.hidden = !open; }); more.textContent = open ? '접기' : '이전 소식 더 보기'; }; box.appendChild(more); }
-    host.prepend(box); });
+    const slot = document.getElementById('setNewsSlot'); slot ? slot.appendChild(box) : host.prepend(box);
+    /* 새 버전이 깔린 직후 한 번만: 설정 맨 위에 '새로워졌어요' 한 줄(닫으면 사라진다) */
+    try { const ver = String((window.__smInfo || {}).version || ''), top = document.getElementById('setNewSlot'), x = list[0];
+      if (top && ver && x && String(x.v) === ver && localStorage.getItem('sm-news-seen') !== ver) { const bar = document.createElement('div'); bar.className = 'setnew'; const nb = document.createElement('b'); nb.textContent = '새로워졌어요 ' + ver; const ns = document.createElement('span'); ns.textContent = String(x.t); const nx = document.createElement('button'); nx.type = 'button'; nx.textContent = '닫기'; nx.onclick = () => { try { localStorage.setItem('sm-news-seen', ver); } catch { } bar.remove(); }; bar.append(nb, ns, nx); top.appendChild(bar); } } catch { }
+  });
   /* ---- 투명 PNG 받는 방식(12-22 "GPT에서 아예 투명으로 가져오는 방법은 없냐"): Codex 에 투명 배경 스위치가 있을 때만 보인다 ---- */
   window.addEventListener('DOMContentLoaded', () => { const host = document.querySelector('#v-settings .wrap'); if (!host) return;
     const st = document.createElement('style'); st.textContent = '.smalpha{background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px 18px;margin:0 0 28px}.smalpha b{font-size:14px;font-weight:600}.smalpha p{margin:6px 0 10px;font-size:13px;color:var(--mute2);line-height:1.55}.smalpha .lnk{all:unset;cursor:pointer;color:#007AFF;font-weight:600}.smalpha .seg[hidden]{display:none}.smalpha .seg{display:inline-flex;background:#F2F2F7;border-radius:10px;padding:3px;gap:2px}.smalpha .seg button{all:unset;cursor:pointer;padding:6px 12px;border-radius:8px;font-size:13px}.smalpha .seg button[aria-pressed="true"]{background:#fff;color:#007AFF;font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.12)}'; document.head.appendChild(st);
@@ -214,7 +218,7 @@ html.smflat .srow:has([data-svin="base"]){display:none}
       [...seg.children].forEach(b => b.setAttribute('aria-pressed', String(b.dataset.m === (inf.alphaMode || 'auto')))); };
     up.append(ub);
     OPT.forEach(([m, l]) => { const b = document.createElement('button'); b.type = 'button'; b.dataset.m = m; b.textContent = l; b.onclick = async () => { try { await api('/api/alpha', { mode: m }); } catch { } await refreshInfo(true); draw(); }; seg.appendChild(b); });
-    box.append(t, d, up, seg); const news = document.getElementById('smNews'); news ? news.after(box) : host.prepend(box);
+    box.append(t, d, up, seg); const aslot = document.getElementById('setAlphaSlot'), news = document.getElementById('smNews'); aslot ? aslot.appendChild(box) : news ? news.after(box) : host.prepend(box);
     draw(); let k = 0; const tick = setInterval(() => { draw(); if (++k > 20) clearInterval(tick); }, 1000); window.addEventListener('sm-info', draw); });
   /* ---- 업데이트: 새 버전은 프로그램이 알아서 받아 두고 다음에 켤 때 바뀐다. 여기서는 알리기만 한다 ---- */
   let upLast = null, upFast = 0;
